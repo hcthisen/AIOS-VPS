@@ -2,7 +2,7 @@ import { mkdir, writeFile, chmod } from "fs/promises";
 import { join } from "path";
 
 import { adminOnly } from "../auth";
-import { config, saveConfig } from "../config";
+import { config, normalizeTimeoutHours, normalizeTimezoneName, saveConfig } from "../config";
 import { badRequest, conflict, Router } from "../http";
 import { currentGitHubRepoFullName, ensureGitHubPushWebhook, getGithubCreds, setGithubCreds, verifyPat } from "../services/github";
 import { log } from "../log";
@@ -183,13 +183,27 @@ export function registerSettingsRoutes(router: Router) {
 
   router.post("/api/settings/time", async (req, res) => {
     await guard(req, res);
-    const timezoneOffsetMinutes = normalizeTimezoneOffsetMinutes(req.body?.timezoneOffsetMinutes);
+    const timezoneOffsetMinutes = req.body?.timezoneOffsetMinutes === undefined
+      ? config.scheduler.timezoneOffsetMinutes
+      : normalizeTimezoneOffsetMinutes(req.body.timezoneOffsetMinutes);
+    // A named zone (e.g. Europe/Copenhagen) follows daylight saving; "" clears it.
+    let timezone = config.scheduler.timezone;
+    if (req.body?.timezone !== undefined) {
+      const raw = String(req.body.timezone || "").trim();
+      timezone = raw ? normalizeTimezoneName(raw) : null;
+      if (raw && !timezone) throw badRequest(`unknown timezone: ${raw}`);
+    }
+    const runTimeoutHours = req.body?.runTimeoutHours === undefined
+      ? config.runs.timeoutHours
+      : normalizeTimeoutHours(req.body.runTimeoutHours);
     saveConfig({
       ...config,
       scheduler: {
         ...config.scheduler,
         timezoneOffsetMinutes,
+        timezone,
       },
+      runs: { ...config.runs, timeoutHours: runTimeoutHours },
     });
     res.json({ ok: true, ...serverTimeSnapshot() });
   });

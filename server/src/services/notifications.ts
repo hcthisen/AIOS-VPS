@@ -74,6 +74,7 @@ export interface TelegramUpdate {
   edited_message?: any;
   channel_post?: any;
   edited_channel_post?: any;
+  callback_query?: any;
 }
 
 export async function telegramApi<T>(botToken: string, method: string, body?: Record<string, unknown>): Promise<T> {

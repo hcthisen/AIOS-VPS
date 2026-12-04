@@ -21,6 +21,19 @@ export interface Run {
   error: string | null;
   log_path: string | null;
   commit_sha: string | null;
+  kind?: string | null;
+  outcome?: string | null;
+  summary?: string | null;
+  question?: string | null;
+  waiting_on?: string | null;
+  verdict?: string | null;
+  movement?: string | null;
+  session_id?: string | null;
+  final_message?: string | null;
+  tokens_in?: number | null;
+  tokens_out?: number | null;
+  cost_usd?: number | null;
+  goal_path?: string | null;
 }
 
 export const runEvents = new EventEmitter();

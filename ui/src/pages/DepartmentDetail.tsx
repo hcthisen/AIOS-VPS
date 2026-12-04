@@ -302,7 +302,7 @@ export function DepartmentDetail({ name, navigate }: { name: string; navigate: (
           <div className="path mono">{d.path}</div>
         </div>
         <div className="page-header-actions">
-          <button className="ghost" onClick={() => navigate("/manual")}>Run now</button>
+          <button className="ghost" onClick={() => navigate(`/threads/${encodeURIComponent(name)}`)}>Open thread</button>
         </div>
       </div>
 

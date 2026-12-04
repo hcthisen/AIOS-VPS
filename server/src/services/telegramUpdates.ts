@@ -90,7 +90,7 @@ async function doPollCurrentCompanyTelegramUpdates(timeout: number) {
     offset: state?.offset ?? 0,
     timeout,
     limit: 50,
-    allowed_updates: ["message", "edited_message", "channel_post", "edited_channel_post"],
+    allowed_updates: ["message", "edited_message", "channel_post", "edited_channel_post", "callback_query"],
   });
 
   recordTelegramPairingUpdates(config.botToken, updates);

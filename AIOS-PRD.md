@@ -87,7 +87,7 @@ The root scope and each department can contain:
 - `org.md` - root-authored organization/deployment context copied into departments.
 - `_org.md` - auto-generated map of sibling departments.
 - `cron/*.md` - scheduled prompts with YAML frontmatter.
-- `goals/*.md` - long-running goals with status, schedule, provider, and state.
+- `goals/*.md` - measurable goals: the owner's words plus `status`, `schedule`, `provider`, `contract`, `review_every`, `timeout` and `state` (see Goals).
 - `.agents/skills/<name>/SKILL.md` - the only skill folder per scope. Codex reads it directly; sync links each skill into `.claude/skills/` (Claude Code) and `.codex/skills/` (older Codex builds). The links are gitignored and rebuilt on every sync.
 - `webhooks/*.md` - webhook handler prompts.
 - `.env` - environment variables and department storage credentials.
@@ -116,20 +116,33 @@ The heartbeat checks due cron tasks roughly once per minute after setup is compl
 
 ## Goals
 
-Goals live in `goals/*.md` and require frontmatter like:
+Goals are measurable outcomes that AIOS drives to completion without circling. A new goal is just the owner's words:
 
 ```md
 ---
-status: active
-schedule: "0 9 * * *"
+status: draft
+schedule: "0 9 * * 1-5"
 provider: codex
-state: {}
 ---
 
-Advance this objective by taking the next smallest useful step.
+Get the carport guide finished and published on the website, with photos.
 ```
 
-Goals are not evaluated continuously. The heartbeat scans goals every tick, but a goal only starts when its own schedule is due. Active goals with wake intervals below 10 minutes are skipped to avoid runaway backlog and budget waste. Agents are instructed to update the goal file state, pause goals that should stop, and mark goals complete when done.
+The goal engine (`server/src/services/goals.ts`) decides what runs, not the agent:
+
+- **Intake run:** turns the owner's words into a `contract` (outcome; `done_when` checks the runner executes itself, written as `file: path`, `command: shell command` or `url: https://...`; 3 to 6 milestones with proofs; `not_now`; `ask_me_first`). The contract is proposed to the owner (inbox card, Telegram buttons) and the goal becomes `active` when approved. A contract without at least one runnable check is rejected.
+- **Work runs:** move the next milestone on the goal's schedule. Progress goes in `state` (`state.milestones_done`); agents may not change `contract`, `status` or `schedule`, which the runner restores after each run.
+- **Review runs:** a fresh session told to assume the goal is not progressing, given the contract, the folder's git history since the last review and AIOS's own run records (not the worker's summaries). It returns a verdict: `on_track`, `drifting`, `circling`, `blocked` or `done`, and a corrected plan.
+
+Stop rules enforced by the runner:
+
+- Two work runs without real output in the goal's folder (movement `none` or `state`) trigger a review; otherwise a review runs every `review_every` work runs (default 3).
+- Two `circling` verdicts in a row pause the goal and ask the owner; three failed runs in a row pause it too.
+- `blocked` (from a work run or a review) sets `status: blocked` and asks the owner; the owner's answer is appended under `## Owner answers` in the goal file and the goal resumes.
+- `done` counts only when the runner's checks pass and a review agrees; then `status: complete`.
+- A run that reports `nothing_to_do` puts the goal to sleep until the goal file or anything committed in its folder changes (re-checked weekly).
+
+Goals written before contracts existed keep running. On their next scheduled wake they get one intake run that proposes a contract (written as `proposed_contract`, delivered as a silent card); they continue working until the owner approves it, and "Not now" leaves them running. A status other than `draft`, `active`, `paused`, `blocked` or `complete` is read as `complete` for words like "completed" or "done" and as `paused` otherwise, so goals that older versions left stopped stay stopped. Failures outside the agent (git sync, provider login, restarts, an owner stop) do not count toward the three-failure pause. Agent edits to `contract`, `status` or `schedule` are recognised by provenance (uncommitted changes or the run's own `aios: run` commit) and undone; owner edits that arrive from the remote are adopted. Runtime counters live in the `goal_runtime` table; the repo keeps the contract, status and state. Wake intervals below 10 minutes are skipped.
 
 ## Webhooks
 
@@ -143,11 +156,21 @@ Public POSTs to `/webhooks/<company>/<department>/<name>` load that file from th
 
 Webhook deliveries are recorded in SQLite and shown in the Webhooks dashboard. Current webhook execution uses provider selection fallback from the execution engine rather than a webhook-specific provider picker.
 
-## Manual Runs and Telegram Root Agent
+## Threads, Inbox and Telegram
 
-The Manual Run dashboard page lets an admin choose a scope, enter a prompt, optionally select a provider, and start a run through the same claim/execution path as scheduled work.
+The Threads page shows each scope's runs as a conversation (prompt, live tool activity, final answer, result) with a composer that starts a run through the same claim/execution path as scheduled work. `/manual` opens Threads. The Goals page shows contracts, milestone progress, verdicts and actions; the Inbox lists everything waiting for the owner (contract approvals, questions, paused goals) and answers it.
 
-The optional Telegram Root Agent converts approved Telegram messages into root-scope conversation turns using the configured provider. Provider session IDs are tracked so a Telegram conversation can continue until reset.
+The optional Telegram Root Agent converts approved Telegram messages into root-scope conversation turns using the configured provider. Provider session IDs are tracked so a Telegram conversation can continue until reset. The Telegram layer (`server/src/services/telegramUi.ts`) follows Hermes Agent's patterns with the plain Bot API:
+
+- typing indicator while a run works, and one silent status message edited in place with the current activity; only the final answer makes a sound;
+- Markdown rendered as Telegram HTML with a plain-text fallback, splitting on paragraph boundaries, and answers longer than eight messages sent as a file;
+- a `/` command menu: `/status`, `/inbox`, `/goals`, `/runs`, `/ask <department> <message>` (a one-off run in that department), `/stop`, `/new`, `/help`;
+- a short "got it" when a message arrives while the agent is busy;
+- inbox items as cards with inline buttons, answered by tapping or by replying to the card;
+- photos and documents saved under the data dir and passed to the agent as paths; `MEDIA: /absolute/path` lines in an answer are sent as files;
+- the root prompt includes notifications sent to the owner in the last 48 hours and open inbox items, so replying to a notification has context; a reply to any message quotes it.
+
+Cards and commands work whenever Telegram is paired; free-text conversation needs the Root Agent enabled.
 
 There is no separate local CLI for manual runs in this repository.
 
@@ -166,18 +189,23 @@ The heartbeat:
 Each run:
 
 1. Syncs the repo with remote before starting.
-2. Claims the requested scope or queues into backlog if busy.
-3. Spawns Claude Code or Codex in the root or department folder.
-4. Streams output to run logs and dashboard events.
-5. On success, processes outbox notifications, runs sync without committing, commits repo changes as `aios: run <id> (<trigger>)`, and pushes.
-6. Records basic token/cost usage when the provider output exposes parseable values.
-7. Releases claims and dispatches backlog entries.
+2. Claims the requested scope or queues into backlog if busy. A cron task is not started again while its previous run is still queued or running.
+3. Spawns Claude Code (`--print --output-format stream-json --verbose --permission-mode bypassPermissions`) or Codex (`exec --json`, no sandbox) in the root or department folder. Agents run with full access by design; the only acceptable isolation would be keeping a run away from other companies' repos, not limiting its tools.
+4. Parses both CLIs' JSON output into one event stream (session, text, tool, usage, error): a readable run log, a `<run>.jsonl` events file, SSE `event` messages for the dashboard and Telegram status updates.
+5. Non-chat runs end by writing a result to `$AIOS_RESULT_FILE` (outside the repo): `outcome` (`progress`, `nothing_to_do`, `blocked`, `done_claimed`), `summary`, `waiting_on`, `question`, `suggested_answer`, plus `verdict`/`plan` for reviews and `contract` for intakes. A fenced `aios-result` block in the final message is accepted as a fallback.
+6. On success, processes outbox notifications, runs sync without committing, commits repo changes as `aios: run <id> (<trigger>)`, pushes, and classifies the run's own commit inside its scope as movement `none`, `state` (only goals/cron/logs/outbox/org files) or `output`.
+7. Records the CLI-reported usage (Claude reports cost; Codex reports tokens), the result, movement, session id and final message on the run.
+8. Releases claims and dispatches backlog entries.
+
+Every run has a hard time limit, 24 hours by default (Settings, `runs.timeoutHours`, `AIOS_RUN_TIMEOUT_HOURS`, or `timeout:` in a cron or goal file). On timeout AIOS sends SIGTERM, then SIGKILL after 30 seconds. Runs left `running` when AIOS restarts are marked failed and their claims released at startup. Global pause is stored and survives restarts.
 
 Codex sandbox mode defaults to `danger-full-access` and can be changed with `AIOS_CODEX_SANDBOX`.
 
+Schedules use a named time zone (for example `Europe/Copenhagen`, which follows daylight saving) when one is set in Settings, otherwise the fixed UTC offset.
+
 ## Claims and Backlog
 
-Claims are stored in SQLite with a six-hour default timeout and are scoped by company. A claimed scope rejects simultaneous work inside that company; new triggers for that scope go into the backlog unless a caller explicitly disables queueing. Different scopes and different companies can run at the same time.
+Claims are stored in SQLite and scoped by company. A run's claim lasts for its time limit plus 15 minutes, so it cannot expire while the run is alive. A claimed scope rejects simultaneous work inside that company; new triggers for that scope go into the backlog unless a caller explicitly disables queueing. Different scopes and different companies can run at the same time.
 
 The execution engine accepts multi-scope run requests internally, but the current dashboard and file-based trigger flows primarily create single-scope runs.
 

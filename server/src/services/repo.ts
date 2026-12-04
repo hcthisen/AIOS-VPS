@@ -1053,6 +1053,7 @@ function shouldRefreshDefaultSkill(name: string, current: string): boolean {
   }
   if (name === "goal-management") {
     return current.includes("Active goals are evaluated about once per heartbeat")
+      || current.includes("Advance this objective by taking the next smallest useful step.")
       || current.includes("otherwise omit it")
       || current.includes("Never delete a goal");
   }
@@ -1093,35 +1094,36 @@ Rules:
 function buildGoalManagementSkillMd(): string {
   return `---
 name: goal-management
-description: Create, edit, pause, and inspect AIOS long-running goals in goals/*.md files.
+description: Create, edit, pause, and inspect AIOS long-running goals in goals/*.md files. AIOS turns each goal into a measurable contract and decides when it works, reviews and stops.
 ---
 # Goal Management
 
-Use this skill when creating or changing long-running AIOS objectives.
+Use this skill when the owner wants a long-running objective, or when you create, change or inspect one.
 
-Goals live in \`goals/*.md\`. Each file is a prompt with YAML frontmatter.
+Goals live in \`goals/*.md\`. To create one, write only the owner's goal in their words and let AIOS do the rest:
 
 \`\`\`md
 ---
-status: active
-schedule: "0 9 * * *"
-provider: claude-code
-state: {}
+status: draft
+schedule: "0 9 * * 1-5"
+provider: codex
 ---
 
-Advance this objective by taking the next smallest useful step.
+Get the carport guide finished and published on the website, with photos.
 \`\`\`
+
+What AIOS does with it:
+- An intake run proposes a \`contract\`: outcome, \`done_when\` checks AIOS runs itself (\`file: path\`, \`command: shell command\`, \`url: https://...\`), 3 to 6 milestones with proofs, \`not_now\` and \`ask_me_first\`. The owner approves it, and the goal becomes \`active\`.
+- Work runs move the next milestone. Every few work runs (\`review_every\`, default 3), or after two runs without real output, a fresh review run judges progress from files and git history.
+- AIOS pauses a goal that circles, asks the owner when it is blocked, and marks it \`complete\` only when the checks pass and a review agrees.
 
 Rules:
 - Use \`provider: claude-code\` or \`provider: codex\`; provider is required.
-- If a goal should stop running but remain available, set \`status: paused\`.
-- Mark a goal \`status: complete\` only when its definition of done is satisfied.
-- Keep \`state\` small and factual so future runs can resume without rereading unrelated history.
-- Each active goal has a \`schedule\` field that controls when AIOS wakes it up. AIOS checks goals every heartbeat, but only starts a goal when its own schedule is due.
-- Tune \`schedule\` to match the goal. Use daily, every-few-days, or weekly schedules for research, growth, and strategy work. Use shorter intervals only for lightweight monitoring.
-- Do not set wake intervals below 10 minutes unless the goal is very short monitoring work; frequent wakeups can create backlog and waste budget.
-- If no useful work is due when woken, exit cleanly after updating \`state\` only if that helps future runs.
-- Keep goals outcome-oriented; put recurring fixed-time work in cron instead.
+- New goals start as \`status: draft\`. Do not write the contract yourself unless the owner dictated it.
+- Never edit \`contract\`, \`status\` or \`schedule\` of a goal that has a contract; AIOS owns them and restores them. Ask the owner to change them.
+- Record progress only in \`state\` (\`state.milestones_done\`, short \`state.notes\`, \`state.decisions\`).
+- To stop a goal, ask the owner or set \`status: paused\` on a goal without a contract.
+- Put fixed-time recurring work in cron instead; goals are for outcomes.
 `;
 }
 

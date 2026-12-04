@@ -4,8 +4,9 @@ import cronParser from "cron-parser";
 import { db } from "../db";
 import { log } from "../log";
 import { checkRemoteForUpdates, gitRun, isGitWorktreeBlocked, reconcilePendingRepoSync, RepoSyncResult, syncRepoWithRemote } from "./repo";
-import { listCronTasks, listGoals } from "./departments";
-import { startRun, isGlobalPaused } from "./executor";
+import { listCronTasks } from "./departments";
+import { runGoalsTick } from "./goals";
+import { startRun, isGlobalPaused, runTimeoutMs } from "./executor";
 import { runSyncLayer } from "./sync";
 import { getSetupPhase } from "../setup-phase";
 import { isSystemUpdateBlocking } from "./systemUpdate";
@@ -15,7 +16,7 @@ import { getCurrentCompanyId, withCompanyContext } from "../company-context";
 import { hasLocalAiosRepo, listCompanies } from "./companies";
 
 const DEFAULT_INTERVAL_MS = 60_000;
-export const MIN_GOAL_INTERVAL_MS = 10 * 60_000;
+export { MIN_GOAL_INTERVAL_MS, isGoalScheduleAllowed } from "./goals";
 let heartbeatTimer: NodeJS.Timeout | null = null;
 let running = false;
 let lastTickAt = 0;
@@ -101,45 +102,28 @@ export async function runHeartbeatTick() {
     if (next <= now) {
       db.prepare(`INSERT INTO cron_state(company_id, path, last_fired, paused) VALUES(?, ?, ?, 0)
                   ON CONFLICT(path) DO UPDATE SET company_id=excluded.company_id, last_fired=excluded.last_fired`).run(getCurrentCompanyId(), t.path, now);
+      // Never stack a second copy of a job that is still queued or running.
+      const trigger = `cron:${t.relPath}`;
+      const staleBefore = now - runTimeoutMs({ timeoutMs: t.timeoutMs }) - 60 * 60 * 1000;
+      const pending = db.prepare("SELECT 1 FROM runs WHERE company_id = ? AND trigger IN (?, ?) AND status IN ('queued', 'running') AND started_at > ? LIMIT 1")
+        .get(getCurrentCompanyId(), trigger, `backlog:${trigger}`, staleBefore);
+      if (pending) {
+        log.info(`skipping ${trigger}: previous run still queued or running`);
+        continue;
+      }
       await startRun({
         departments: [t.department],
-        trigger: `cron:${t.relPath}`,
+        trigger,
         prompt: t.prompt,
         provider: (t.provider as any) || undefined,
+        kind: "task",
+        timeoutMs: t.timeoutMs,
       });
     }
   }
 
-  // Goals are scheduled wakeups. The heartbeat checks them every minute, but a
-  // goal only runs when its own schedule is due.
-  const goals = await listGoals();
-  for (const g of goals) {
-    if (g.status !== "active") continue;
-    if (!isGoalScheduleAllowed(g.schedule)) {
-      log.warn(`goal schedule '${g.schedule}' in ${g.relPath} is below the 10 minute minimum; skipping`);
-      continue;
-    }
-    const state = db.prepare("SELECT * FROM goal_state WHERE company_id = ? AND path = ?").get(getCurrentCompanyId(), g.path) as { last_fired: number } | undefined;
-    const lastFired = state?.last_fired ?? 0;
-    let next: number;
-    try {
-      const it = cronParser.parseExpression(g.schedule, schedulerCronOptions(new Date(lastFired || now - 60_000)));
-      next = it.next().getTime();
-    } catch (e: any) {
-      log.warn(`invalid goal schedule '${g.schedule}' in ${g.relPath}`);
-      continue;
-    }
-    if (next > now) continue;
-
-    db.prepare(`INSERT INTO goal_state(company_id, path, last_fired) VALUES(?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET company_id=excluded.company_id, last_fired=excluded.last_fired`).run(getCurrentCompanyId(), g.path, now);
-    await startRun({
-      departments: [g.department],
-      trigger: `goal:${g.relPath}`,
-      prompt: buildGoalWakePrompt(g),
-      provider: (g.provider as any) || undefined,
-    });
-  }
+  // Goals: the goal engine decides intake, work or review runs and applies stop rules.
+  await runGoalsTick(now);
 }
 
 export async function runAllCompaniesHeartbeatTick() {
@@ -160,32 +144,4 @@ async function commitOutboxCleanup() {
   if (!stdout.trim()) return;
   await gitRun(["commit", "-m", "aios: process owner notifications"]);
   lastGitSync = await syncRepoWithRemote({ notifyOnRemoteWins: true });
-}
-
-export function isGoalScheduleAllowed(schedule: string, minIntervalMs = MIN_GOAL_INTERVAL_MS): boolean {
-  try {
-    const it = cronParser.parseExpression(schedule, schedulerCronOptions(new Date()));
-    const first = it.next().getTime();
-    const second = it.next().getTime();
-    return second - first >= minIntervalMs;
-  } catch {
-    return true;
-  }
-}
-
-export function buildGoalWakePrompt(goal: { relPath: string; schedule: string; prompt: string }): string {
-  return [
-    "You have been woken up to work on a long-running AIOS goal.",
-    "",
-    `Goal file: ${goal.relPath}`,
-    `Current wake schedule: ${goal.schedule}`,
-    "Minimum wake interval: 10 minutes. Prefer hourly, daily, or weekly schedules unless this is lightweight monitoring work.",
-    "",
-    "You may update this goal file, including its schedule, status, and state, when a different wake cadence better fits the goal.",
-    "Never delete this goal. If it should stop running, set status: paused. If it is done, set status: complete.",
-    "Take the next smallest useful step. If no useful work is due, update state only if helpful and exit.",
-    "",
-    "Goal:",
-    goal.prompt,
-  ].join("\n");
 }

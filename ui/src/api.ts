@@ -67,7 +67,7 @@ export function apiStream(path: string, handlers: { onEvent: (event: string, dat
   const es = new EventSource(url.toString(), { withCredentials: true } as any);
   const raw = es as any;
   // EventSource gives us .addEventListener for named events.
-  const names = ["output", "update", "finished", "run.created", "run.updated", "run.finished"];
+  const names = ["output", "update", "event", "finished", "run.created", "run.updated", "run.finished", "run.event"];
   for (const n of names) {
     es.addEventListener(n, (e) => {
       try { handlers.onEvent(n, JSON.parse((e as MessageEvent).data)); } catch {}

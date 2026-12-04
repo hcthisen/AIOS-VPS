@@ -19,7 +19,11 @@ import { maybeServePublicObject } from "./services/publicBaseUrl";
 import { reconcileSystemUpdateState } from "./services/systemUpdate";
 import { startTelegramAgent } from "./services/telegramAgent";
 import { startTelegramUpdates } from "./services/telegramUpdates";
-import { recoverOrphanedQueuedBacklogRuns } from "./services/executor";
+import { processBacklogForDepartments, recoverInterruptedRuns, recoverOrphanedQueuedBacklogRuns } from "./services/executor";
+import { listCompanies } from "./services/companies";
+import { startGoalEngine } from "./services/goals";
+import { registerGoalRoutes } from "./routes/goals";
+import { withCompanyContext } from "./company-context";
 import { initCompanyContextFallback, repairIncompleteRunnableCompanies } from "./services/companies";
 
 async function main() {
@@ -35,6 +39,7 @@ async function main() {
   registerOnboardingRoutes(router);
   registerCompanyRoutes(router);
   registerDashboardRoutes(router);
+  registerGoalRoutes(router);
   registerStorageRoutes(router);
   registerSettingsRoutes(router);
   registerGithubWebhookRoutes(router);
@@ -56,8 +61,19 @@ async function main() {
   await reconcileSystemUpdateState().catch((e) => log.warn("system update recovery check failed", String(e?.message || e)));
   const repairedCompanies = repairIncompleteRunnableCompanies();
   if (repairedCompanies) log.warn(`repaired ${repairedCompanies} runnable incomplete compan${repairedCompanies === 1 ? "y" : "ies"}`);
-  const recoveredBacklogRuns = recoverOrphanedQueuedBacklogRuns();
-  if (recoveredBacklogRuns) log.warn(`recovered ${recoveredBacklogRuns} orphaned queued backlog run(s)`);
+  for (const company of listCompanies()) {
+    await withCompanyContext(company, async () => {
+      const recoveredBacklogRuns = recoverOrphanedQueuedBacklogRuns();
+      if (recoveredBacklogRuns) log.warn(`recovered ${recoveredBacklogRuns} orphaned queued backlog run(s) for ${company.slug}`);
+      const interrupted = recoverInterruptedRuns();
+      if (interrupted.count) {
+        log.warn(`marked ${interrupted.count} interrupted run(s) as failed for ${company.slug}`);
+        // Work that queued behind an interrupted run would otherwise wait for an unrelated trigger.
+        await processBacklogForDepartments(interrupted.departments).catch((e) => log.warn("backlog after recovery failed", e?.message || e));
+      }
+    });
+  }
+  startGoalEngine();
   startHeartbeat();
   startTelegramUpdates();
   startTelegramAgent();

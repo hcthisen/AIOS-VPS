@@ -16,7 +16,9 @@ import { BacklogPage } from "./pages/Backlog";
 import { WebhooksPage } from "./pages/Webhooks";
 import { UsagePage } from "./pages/Usage";
 import { TerminalPage } from "./pages/Terminal";
-import { ManualRunPage } from "./pages/ManualRun";
+import { ThreadsPage } from "./pages/Threads";
+import { GoalsPage } from "./pages/Goals";
+import { InboxPage } from "./pages/Inbox";
 import { RunDetail } from "./pages/RunDetail";
 import { SettingsPage } from "./pages/Settings";
 import { ServerClock } from "./components/ServerClock";
@@ -44,6 +46,7 @@ export function App() {
   const [systemUpdate, setSystemUpdate] = useState<any>(null);
   const [companies, setCompanies] = useState<Company[]>([]);
   const [activeCompany, setActiveCompany] = useState<Company | null>(null);
+  const [inboxOpen, setInboxOpen] = useState(0);
 
   const refresh = async () => {
     const m = await api<Me>("/api/auth/me");
@@ -116,6 +119,30 @@ export function App() {
     };
   }, [me?.user?.isAdmin, me?.setupPhase]);
 
+  useEffect(() => {
+    if (!me?.user || me.setupPhase !== "complete" || !activeCompany) {
+      setInboxOpen(0);
+      return;
+    }
+    let cancelled = false;
+    const load = async () => {
+      try {
+        const r = await api<{ open: number }>("/api/inbox?status=open");
+        if (!cancelled) setInboxOpen(r.open || 0);
+      } catch {
+        if (!cancelled) setInboxOpen(0);
+      }
+    };
+    load();
+    const timer = window.setInterval(load, 30_000);
+    window.addEventListener("aios-inbox-changed", load);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+      window.removeEventListener("aios-inbox-changed", load);
+    };
+  }, [me?.user?.id, me?.setupPhase, activeCompany?.slug]);
+
   if (!me) return <div className="auth-wrap"><div>Loading…</div></div>;
 
   if (!me.user) {
@@ -174,9 +201,14 @@ export function App() {
           </div>
         )}
         <a className={path === "/" ? "active" : ""} onClick={() => go("/")}>Overview</a>
+        <a className={path === "/inbox" ? "active" : ""} onClick={() => go("/inbox")}>
+          <span>Inbox</span>
+          {inboxOpen > 0 ? <span className="badge warn nav-count" aria-label={`${inboxOpen} open`}>{inboxOpen}</span> : null}
+        </a>
+        <a className={isThreadsPath(path) ? "active" : ""} onClick={() => go("/threads")}>Threads</a>
+        <a className={path === "/goals" ? "active" : ""} onClick={() => go("/goals")}>Goals</a>
         <a className={path.startsWith("/runs") ? "active" : ""} onClick={() => go("/runs")}>Runs</a>
         <a className={path.startsWith("/departments") ? "active" : ""} onClick={() => go("/departments")}>Departments</a>
-        <a className={path === "/manual" ? "active" : ""} onClick={() => go("/manual")}>Manual run</a>
         <a className={path === "/backlog" ? "active" : ""} onClick={() => go("/backlog")}>Backlog</a>
         <a className={path === "/webhooks" ? "active" : ""} onClick={() => go("/webhooks")}>Webhooks</a>
         <a className={path === "/usage" ? "active" : ""} onClick={() => go("/usage")}>Usage</a>
@@ -201,13 +233,30 @@ function titleFor(path: string): string {
   if (path === "/companies/new") return "Add company";
   if (path.startsWith("/runs")) return "Runs";
   if (path.startsWith("/departments")) return "Departments";
-  if (path === "/manual") return "Manual run";
+  if (isThreadsPath(path)) return "Threads";
+  if (path === "/goals") return "Goals";
+  if (path === "/inbox") return "Inbox";
   if (path === "/backlog") return "Backlog";
   if (path === "/webhooks") return "Webhooks";
   if (path === "/usage") return "Usage";
   if (path === "/terminal") return "Terminal";
   if (path === "/settings") return "Settings";
   return "";
+}
+
+function isThreadsPath(path: string): boolean {
+  return path === "/manual" || path === "/threads" || path.startsWith("/threads/");
+}
+
+function threadScopeFromPath(path: string): string | null {
+  if (!path.startsWith("/threads/")) return null;
+  const raw = path.slice("/threads/".length).split("/")[0];
+  if (!raw) return null;
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
 }
 
 function setupPhaseToRoute(phase: string) {
@@ -260,7 +309,9 @@ function Page({ path, navigate, me, refresh, refreshCompanies }: { path: string;
   if (path.startsWith("/runs/")) return <RunDetail id={path.split("/")[2]} navigate={navigate} />;
   if (path === "/departments") return <DepartmentsPage navigate={navigate} />;
   if (path.startsWith("/departments/")) return <DepartmentDetail name={decodeURIComponent(path.split("/")[2])} navigate={navigate} />;
-  if (path === "/manual") return <ManualRunPage />;
+  if (isThreadsPath(path)) return <ThreadsPage scope={threadScopeFromPath(path)} navigate={navigate} />;
+  if (path === "/goals") return <GoalsPage navigate={navigate} />;
+  if (path === "/inbox") return <InboxPage navigate={navigate} />;
   if (path === "/backlog") return <BacklogPage />;
   if (path === "/webhooks") return <WebhooksPage navigate={navigate} />;
   if (path === "/usage") return <UsagePage />;

@@ -94,7 +94,9 @@ describe("telegramUpdates", () => {
     `).get(company.id) as { text: string; status: string } | undefined;
 
     assert.equal(result.polled, true);
-    assert.deepEqual(calls, ["agent:token:getMe", "agent:token:getUpdates"]);
+    // The command menu is registered once per bot token alongside the first poll.
+    assert.ok(calls.includes("agent:token:setMyCommands"));
+    assert.deepEqual(calls.filter((call) => !call.endsWith(":setMyCommands")), ["agent:token:getMe", "agent:token:getUpdates"]);
     assert.equal(row?.text, "run root");
     assert.equal(row?.status, "queued");
   });
@@ -151,7 +153,9 @@ describe("telegramUpdates", () => {
       WHERE company_id = ? AND update_id = 30
     `).get(agentCompany.id) as { text: string; status: string } | undefined;
 
-    assert.deepEqual(calls, ["agent:token:getMe", "agent:token:getUpdates"]);
+    // The command menu is registered once per bot token alongside the first poll.
+    assert.ok(calls.includes("agent:token:setMyCommands"));
+    assert.deepEqual(calls.filter((call) => !call.endsWith(":setMyCommands")), ["agent:token:getMe", "agent:token:getUpdates"]);
     assert.equal(row?.text, "run root");
     assert.equal(row?.status, "queued");
 

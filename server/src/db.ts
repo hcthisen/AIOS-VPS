@@ -189,6 +189,81 @@ function migrateCompanySchema() {
   migrateClaimsTable();
   migrateTelegramAgentMessagesTable();
   migrateOwnerNotificationsTable();
+  migrateRunFoundation();
+}
+
+// Run results, goals and the owner inbox. Additive only, so databases from
+// older AIOS versions upgrade in place on the first start after Update now.
+function migrateRunFoundation() {
+  const runColumns: Array<[string, string]> = [
+    ["kind", "TEXT"],
+    ["outcome", "TEXT"],
+    ["summary", "TEXT"],
+    ["question", "TEXT"],
+    ["waiting_on", "TEXT"],
+    ["verdict", "TEXT"],
+    ["movement", "TEXT"],
+    ["session_id", "TEXT"],
+    ["final_message", "TEXT"],
+    ["tokens_in", "INTEGER"],
+    ["tokens_out", "INTEGER"],
+    ["cost_usd", "REAL"],
+    ["goal_path", "TEXT"],
+  ];
+  for (const [column, definition] of runColumns) addColumnIfMissing("runs", column, definition);
+  db.exec("CREATE INDEX IF NOT EXISTS idx_runs_goal ON runs(company_id, goal_path, started_at DESC)");
+
+  // Usage rows written before this version were regex estimates scraped from
+  // logs. They stay, marked as legacy, and are left out of the totals.
+  addColumnIfMissing("usage", "source", "TEXT");
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS goal_runtime (
+      company_id             INTEGER NOT NULL DEFAULT 1,
+      path                   TEXT NOT NULL,
+      approved_contract      TEXT,
+      approved_at            INTEGER,
+      proposed_contract      TEXT,
+      intake_run_id          TEXT,
+      work_runs_since_review INTEGER NOT NULL DEFAULT 0,
+      no_movement_streak     INTEGER NOT NULL DEFAULT 0,
+      circling_streak        INTEGER NOT NULL DEFAULT 0,
+      failure_streak         INTEGER NOT NULL DEFAULT 0,
+      last_outcome           TEXT,
+      last_verdict           TEXT,
+      last_verdict_at        INTEGER,
+      last_summary           TEXT,
+      plan                   TEXT,
+      force_next             TEXT,
+      checks_failed          TEXT,
+      sleep_signature        TEXT,
+      sleep_since            INTEGER,
+      paused_reason          TEXT,
+      updated_at             INTEGER NOT NULL DEFAULT 0,
+      PRIMARY KEY (company_id, path)
+    );
+
+    CREATE TABLE IF NOT EXISTS inbox_items (
+      id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+      company_id          INTEGER NOT NULL DEFAULT 1,
+      kind                TEXT NOT NULL,
+      scope               TEXT NOT NULL,
+      ref                 TEXT,
+      title               TEXT NOT NULL,
+      body                TEXT NOT NULL,
+      suggested           TEXT,
+      actions             TEXT NOT NULL DEFAULT '[]',
+      status              TEXT NOT NULL DEFAULT 'open',
+      answer              TEXT,
+      run_id              TEXT,
+      telegram_chat_id    TEXT,
+      telegram_message_id INTEGER,
+      created_at          INTEGER NOT NULL,
+      answered_at         INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_inbox_open ON inbox_items(company_id, status, created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_inbox_telegram ON inbox_items(telegram_chat_id, telegram_message_id);
+  `);
 }
 
 function tableColumns(table: string): string[] {

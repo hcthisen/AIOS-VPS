@@ -23,12 +23,15 @@ See [`AIOS-PRD.md`](./AIOS-PRD.md) for the full product specification.
 - System-managed sync layer: automatic migration to one `AGENTS.md` and one `.agents/skills/` per scope, gitignored `.claude/skills` and `.codex/skills` links, generic instruction bootstrap, `org.md` propagation, auto-generated `_org.md`
 - Provider-neutral execution (Claude Code or Codex, selectable per task)
 - Owner notification outbox with Telegram / email delivery
-- Optional inbound Telegram Root Agent chat
+- Measurable goals: intake proposes a contract with runner-executed checks, work and review runs, automatic pause when a goal circles, completion only when checks pass
+- Owner inbox for approvals and questions, answered from the dashboard or Telegram cards
+- Optional inbound Telegram Root Agent chat with typing indicator, live status, command menu, buttons, files and voice
+- Threads view: each scope's runs as a conversation with live tool activity
 - Per-department S3-compatible file storage with dashboard browsing and public URL support
 - Self-update from Settings against the configured AIOS-VPS repo/branch
 - Re-authorize providers, GitHub, and notifications from Settings after onboarding
 - Embedded terminal, per-run and global kill switches
-- Usage + cost tracking, live streaming output
+- CLI-reported usage and cost, live structured run events, 24-hour run limit, restart recovery
 
 ## Tech stack
 

@@ -3,13 +3,13 @@
 
 import { spawn, ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
-import { mkdir, writeFile, appendFile, readFile } from "fs/promises";
+import { mkdir, writeFile, appendFile, rm } from "fs/promises";
 import { existsSync } from "fs";
 import { join } from "path";
 
 import { config } from "../config";
 import { getCurrentCompanyId } from "../company-context";
-import { db } from "../db";
+import { db, kvGet, kvSet } from "../db";
 import { log } from "../log";
 import {
   buildAnthropicAuthEnv, buildOpenAiAuthEnv,
@@ -24,6 +24,11 @@ import { isSystemUpdateBlocking } from "./systemUpdate";
 import { displayProvider, isProviderAuthorized } from "./providerAvailability";
 import { processOwnerNotificationOutbox } from "./ownerNotifications";
 import { claudeInstructionArgs } from "./claudeCompat";
+import { RunEvent, RunStreamParser, renderRunEvent } from "./runStream";
+import {
+  Movement, RunKind, RunResult, buildResultInstructions, classifyMovement, eventsFilePath,
+  readRunResult, resultFilePath, stripFencedResult,
+} from "./runResult";
 
 export type Provider = "claude-code" | "codex";
 type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access" | "bypass";
@@ -40,6 +45,21 @@ export interface RunRequest {
     source: "telegram";
     sessionId?: string | null;
   };
+  /** What the run is for; decides the result contract appended to the prompt. Defaults to "task", or "chat" for conversations. */
+  kind?: RunKind;
+  /** Goal file (absolute path) for goal runs. */
+  goalPath?: string;
+  /** Hard stop for this run; defaults to the configured run timeout (24h). */
+  timeoutMs?: number;
+}
+
+export interface RunFinishedPayload {
+  runId: string;
+  conversation: ProviderConversationResult | null;
+  result: RunResult | null;
+  movement: Movement | null;
+  kind: RunKind;
+  goalPath: string | null;
 }
 
 const activeProcesses = new Map<string, { proc: ChildProcess; companyId: number }>();
@@ -47,14 +67,36 @@ const pausedCompanies = new Set<number>();
 
 setGitWorktreeBlocked(() => activeProcessCount() > 0);
 
+function pauseKey(companyId = getCurrentCompanyId()) {
+  return `company.${companyId}.globalPause`;
+}
+
 export function setGlobalPause(paused: boolean) {
   const companyId = getCurrentCompanyId();
   if (paused) pausedCompanies.add(companyId);
   else pausedCompanies.delete(companyId);
+  kvSet(pauseKey(companyId), paused ? "1" : "0");
   log.info(`global-pause: ${paused}`);
 }
 
-export function isGlobalPaused() { return pausedCompanies.has(getCurrentCompanyId()); }
+/** Pause is stored, so a restart (or Update now) does not silently resume a paused company. */
+export function isGlobalPaused() {
+  const companyId = getCurrentCompanyId();
+  if (pausedCompanies.has(companyId)) return true;
+  if (kvGet(pauseKey(companyId)) === "1") {
+    pausedCompanies.add(companyId);
+    return true;
+  }
+  return false;
+}
+
+export function runTimeoutMs(req?: Pick<RunRequest, "timeoutMs">): number {
+  if (req?.timeoutMs && req.timeoutMs > 0) return req.timeoutMs;
+  return Math.round(config.runs.timeoutHours * 60 * 60 * 1000);
+}
+
+// A claim must outlive the run it protects, so it is tied to the run timeout.
+const CLAIM_GRACE_MS = 15 * 60 * 1000;
 
 function getDefaultProvider(): Provider {
   return (process.env.AIOS_DEFAULT_PROVIDER as Provider) || "claude-code";
@@ -133,15 +175,16 @@ export interface ProviderConversationResult {
 }
 
 export function cliArgs(provider: Provider, prompt: string, conversation?: RunRequest["conversation"]): { bin: string; args: string[]; stdin?: string } {
-  // Both CLIs accept a headless prompt path. Use stdin to avoid argv-length/escape concerns.
+  // Both CLIs read the prompt from stdin and print one JSON event per line.
+  // Agents run with full access: Claude Code bypasses permission prompts and
+  // Codex runs without a sandbox unless AIOS_CODEX_SANDBOX says otherwise.
   if (provider === "claude-code") {
+    const args = ["--print", "--output-format", "stream-json", "--verbose", "--permission-mode", "bypassPermissions"];
     if (conversation) {
-      const args = ["--print", "--permission-mode", "acceptEdits", "--output-format", "json"];
       if (conversation.sessionId) args.push("--resume", conversation.sessionId);
       else args.push("--session-id", randomUUID());
-      return { bin: "claude", args, stdin: prompt };
     }
-    return { bin: "claude", args: ["--print", "--permission-mode", "acceptEdits"], stdin: prompt };
+    return { bin: "claude", args, stdin: prompt };
   }
   const sandbox = getCodexSandboxMode();
   if (conversation?.sessionId) {
@@ -150,15 +193,8 @@ export function cliArgs(provider: Provider, prompt: string, conversation?: RunRe
     args.push(conversation.sessionId, "-");
     return { bin: "codex", args, stdin: prompt };
   }
-  if (conversation) {
-    const args = ["exec", "--json", "--skip-git-repo-check"];
-    if (sandbox === "bypass") args.push("--dangerously-bypass-approvals-and-sandbox");
-    else args.push("--sandbox", sandbox);
-    args.push("-");
-    return { bin: "codex", args, stdin: prompt };
-  }
-  const args = ["exec", "--skip-git-repo-check"];
-  if (sandbox === "bypass") args.push("--dangerously-bypass-approvals-and-sandbox");
+  const args = ["exec", "--json", "--skip-git-repo-check"];
+  if (sandbox === "bypass" || sandbox === "danger-full-access") args.push("--dangerously-bypass-approvals-and-sandbox");
   else args.push("--sandbox", sandbox);
   args.push("-");
   return { bin: "codex", args, stdin: prompt };
@@ -195,8 +231,9 @@ export async function startRun(req: RunRequest): Promise<StartRunResult> {
     prompt: req.prompt,
     status: "queued",
   });
+  updateRun(run.id, { kind: runKind(req), goal_path: req.goalPath || null });
 
-  const claimed = claimDepartments(depts, run.id);
+  const claimed = claimDepartments(depts, run.id, runTimeoutMs(req) + CLAIM_GRACE_MS);
   if (!claimed) {
     if (req.queueIfBusy === false) {
       updateRun(run.id, { status: "canceled", error: "department busy; not queued" });
@@ -209,6 +246,9 @@ export async function startRun(req: RunRequest): Promise<StartRunResult> {
       provider: req.provider,
       departments: depts,
       conversation: req.conversation,
+      kind: req.kind,
+      goalPath: req.goalPath,
+      timeoutMs: req.timeoutMs,
     });
     updateRun(run.id, { status: "queued", error: "department busy; queued to backlog" });
     return { run: getRun(run.id)!, accepted: false, queued: true };
@@ -244,7 +284,7 @@ async function startQueuedRun(runId: string, req: RunRequest): Promise<StartRunR
 
   expireStaleClaims();
   const depts = req.departments.length ? req.departments : ["_root"];
-  const claimed = claimDepartments(depts, runId);
+  const claimed = claimDepartments(depts, runId, runTimeoutMs(req) + CLAIM_GRACE_MS);
   if (!claimed) {
     for (const d of depts) enqueueBacklog(d, req.trigger, {
       runId,
@@ -252,6 +292,9 @@ async function startQueuedRun(runId: string, req: RunRequest): Promise<StartRunR
       provider: req.provider,
       departments: depts,
       conversation: req.conversation,
+      kind: req.kind,
+      goalPath: req.goalPath,
+      timeoutMs: req.timeoutMs,
     });
     updateRun(runId, { error: "department busy; queued to backlog" });
     return { run: getRun(runId)!, accepted: false, queued: true };
@@ -263,10 +306,28 @@ async function startQueuedRun(runId: string, req: RunRequest): Promise<StartRunR
   return { run: getRun(runId)!, accepted: true };
 }
 
+/** Run and always finish: an unexpected error must not leave the run "running" and its claim held. */
 async function actuallyRun(runId: string, depts: string[], req: RunRequest) {
+  try {
+    await actuallyRunInner(runId, depts, req);
+  } catch (e: any) {
+    log.error("run crashed before it finished", runId, e?.message || e);
+    const entry = activeProcesses.get(runId);
+    if (entry) {
+      try { entry.proc.kill("SIGTERM"); } catch {}
+      activeProcesses.delete(runId);
+    }
+    const current = getRun(runId);
+    if (current && (current.status === "queued" || current.status === "running")) {
+      await finalize(runId, depts, { exitCode: 1, error: `AIOS error: ${e?.message || e}`, status: "failed" }, null, { kind: runKind(req), goalPath: req.goalPath });
+    }
+  }
+}
+
+async function actuallyRunInner(runId: string, depts: string[], req: RunRequest) {
   const git = await syncRepoWithRemote({ notifyOnRemoteWins: true });
   if (!git.ok) {
-    await finalize(runId, depts, { exitCode: 1, error: `git sync failed: ${git.error || "unknown error"}` });
+    await finalize(runId, depts, { exitCode: 1, error: `git sync failed: ${git.error || "unknown error"}` }, null, { kind: runKind(req), goalPath: req.goalPath });
     return;
   }
 
@@ -280,12 +341,19 @@ async function actuallyRun(runId: string, depts: string[], req: RunRequest) {
   // Primary department folder is the cwd.
   const cwd = depts[0] === "_root" ? config.repoDir : join(config.repoDir, depts[0]);
   if (!existsSync(cwd)) {
-    await finalize(runId, depts, { exitCode: 1, error: `cwd missing: ${cwd}` });
+    await finalize(runId, depts, { exitCode: 1, error: `cwd missing: ${cwd}` }, null, { kind: runKind(req), goalPath: req.goalPath });
     return;
   }
 
   const env = await buildRunEnv(provider, cwd);
-  const { bin, args, stdin } = cliArgs(provider, req.prompt, req.conversation);
+  const kind = runKind(req);
+  const resultPath = resultFilePath(runId);
+  const eventsPath = eventsFilePath(runId);
+  await rm(resultPath, { force: true }).catch(() => {});
+  env.AIOS_RESULT_FILE = resultPath;
+  env.AIOS_RUN_ID = runId;
+  const prompt = `${req.prompt}${buildResultInstructions(kind)}`;
+  const { bin, args, stdin } = cliArgs(provider, prompt, req.conversation);
   if (provider === "claude-code") {
     try {
       args.push(...(await claudeInstructionArgs(config.repoDir, cwd, env)));
@@ -293,69 +361,69 @@ async function actuallyRun(runId: string, depts: string[], req: RunRequest) {
       log.warn("could not prepare AGENTS.md fallback for Claude Code; starting without it", e?.message || e);
     }
   }
+  const preHead = await headSha();
 
   let child: ChildProcess;
   try {
     child = spawn(bin, args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
   } catch (e: any) {
-    await finalize(runId, depts, { exitCode: 1, error: `spawn failed: ${e?.message || e}` });
+    await finalize(runId, depts, { exitCode: 1, error: `spawn failed: ${e?.message || e}` }, null, { kind, goalPath: req.goalPath });
     return;
   }
   activeProcesses.set(runId, { proc: child, companyId: getCurrentCompanyId() });
 
-  const stdoutChunks: Buffer[] = [];
-  const stderrChunks: Buffer[] = [];
-
-  const pipe = (chunk: Buffer) => {
-    appendFile(logPath, chunk).catch(() => {});
-    runEvents.emit("run.output", { runId, chunk: chunk.toString("utf-8") });
+  const writeLog = (text: string) => {
+    appendFile(logPath, text).catch(() => {});
+    runEvents.emit("run.output", { runId, chunk: text });
   };
-  if (provider === "codex") {
-    child.stdout?.on("data", (chunk: Buffer) => { stdoutChunks.push(Buffer.from(chunk)); });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrChunks.push(Buffer.from(chunk));
-      pipe(chunk);
-    });
-  } else {
-    child.stdout?.on("data", (chunk: Buffer) => {
-      stdoutChunks.push(Buffer.from(chunk));
-      pipe(chunk);
-    });
-    child.stderr?.on("data", (chunk: Buffer) => {
-      stderrChunks.push(Buffer.from(chunk));
-      pipe(chunk);
-    });
-  }
+  const parser = new RunStreamParser(provider, (event: RunEvent) => {
+    appendFile(eventsPath, `${JSON.stringify({ at: Date.now(), ...event })}\n`).catch(() => {});
+    writeLog(renderRunEvent(event));
+    runEvents.emit("run.event", { runId, event });
+  }, (line) => writeLog(`${line}\n`));
+  child.stdout?.on("data", (chunk: Buffer) => parser.push(chunk.toString("utf-8")));
+  child.stderr?.on("data", (chunk: Buffer) => writeLog(chunk.toString("utf-8")));
 
   if (stdin && child.stdin) {
+    child.stdin.on("error", () => {});
     child.stdin.write(stdin);
     child.stdin.end();
   }
 
-  const exit: Promise<{ code: number | null; signal: NodeJS.Signals | null }> = new Promise((r) => {
-    child.on("exit", (code, signal) => r({ code, signal }));
+  // Hard stop. SIGTERM first, then SIGKILL if the CLI ignores it.
+  const timeoutMs = runTimeoutMs(req);
+  let timedOut = false;
+  let killTimer: NodeJS.Timeout | null = null;
+  const timeoutTimer = setTimeout(() => {
+    timedOut = true;
+    writeLog(`\n[aios] run exceeded its ${formatDuration(timeoutMs)} limit; stopping it\n`);
+    try { child.kill("SIGTERM"); } catch {}
+    killTimer = setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 30_000);
+  }, timeoutMs);
+
+  const { code, signal } = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.on("error", (e) => {
+      writeLog(`\n[aios] could not start ${bin}: ${e?.message || e}\n`);
+      resolve({ code: 127, signal: null });
+    });
+    child.on("close", (exitCode, exitSignal) => resolve({ code: exitCode, signal: exitSignal }));
   });
-  const { code, signal } = await exit;
+  clearTimeout(timeoutTimer);
+  if (killTimer) clearTimeout(killTimer);
   activeProcesses.delete(runId);
+  parser.end();
 
-  if (provider === "codex") {
-    const stdoutText = Buffer.concat(stdoutChunks).toString("utf-8");
-    const stderrText = Buffer.concat(stderrChunks).toString("utf-8");
-    if (shouldAppendCodexStdout(stdoutText, stderrText)) {
-      const chunk = Buffer.from(stdoutText, "utf-8");
-      pipe(chunk);
-    }
-  }
-
-  const conversation = req.conversation
-    ? parseProviderConversationResult(provider, Buffer.concat(stdoutChunks).toString("utf-8"))
-    : null;
+  const finalMessage = parser.finalMessage ? stripFencedResult(parser.finalMessage) : null;
+  const conversation: ProviderConversationResult = { sessionId: parser.sessionId, finalMessage };
+  const result = kind === "chat" ? null : await readRunResult(runId, parser.finalMessage);
 
   let commitSha: string | null = null;
+  let movement: Movement | null = null;
   if (code === 0 && req.commitOnSuccess !== false) {
     if (activeProcessCount() > 0) {
       markInboundSyncPending("agent finished while another agent is active");
       log.info("deferring git commit until active agents finish", runId);
+      movement = "unknown";
     } else {
       await processOwnerNotificationOutbox({ runId }).catch((e) => {
         log.warn("owner notification outbox processing failed", runId, e?.message || e);
@@ -363,23 +431,73 @@ async function actuallyRun(runId: string, depts: string[], req: RunRequest) {
       await runSyncLayer({ commit: false }).catch((e) => {
         log.warn("sync after run failed", runId, e?.message || e);
       });
-      commitSha = await tryCommitAndPush(runId, depts[0], req.trigger).catch((e) => {
+      const committed = await tryCommitAndPush(runId, depts[0], req.trigger).catch((e) => {
         log.warn("commit/push failed", runId, e?.message || e);
         return null;
       });
+      commitSha = committed?.head || null;
+      movement = await measureMovement(depts[0], committed?.own || null, preHead);
     }
   }
 
-  await recordUsage(runId, depts[0], provider, logPath);
+  await recordUsage(runId, depts[0], provider, parser.usage);
 
-  const killed = signal === "SIGTERM" || signal === "SIGKILL";
-  const status = killed ? "killed" : code === 0 ? "succeeded" : "failed";
+  const killed = !timedOut && (signal === "SIGTERM" || signal === "SIGKILL");
+  const status = timedOut ? "failed" : killed ? "killed" : code === 0 ? "succeeded" : "failed";
+  const error = timedOut
+    ? `timed out after ${formatDuration(timeoutMs)}`
+    : code === 0 ? null : (parser.errors[parser.errors.length - 1] || `exit ${code}${signal ? ` sig ${signal}` : ""}`);
+  updateRun(runId, {
+    session_id: parser.sessionId,
+    final_message: finalMessage ? finalMessage.slice(0, 20_000) : null,
+    outcome: result?.outcome || null,
+    summary: result?.summary || null,
+    question: result?.question || null,
+    waiting_on: result?.waitingOn || null,
+    verdict: result?.verdict || null,
+    movement,
+    tokens_in: parser.usage?.tokensIn ?? null,
+    tokens_out: parser.usage?.tokensOut ?? null,
+    cost_usd: parser.usage?.costUsd ?? null,
+  });
   await finalize(runId, depts, {
     exitCode: code ?? -1,
-    error: code === 0 ? null : `exit ${code}${signal ? ` sig ${signal}` : ""}`,
+    error,
     commitSha,
     status,
-  }, conversation);
+  }, conversation, { kind, goalPath: req.goalPath, result, movement });
+}
+
+function runKind(req: RunRequest): RunKind {
+  return req.kind || (req.conversation ? "chat" : "task");
+}
+
+function formatDuration(ms: number): string {
+  const hours = ms / 3_600_000;
+  if (hours >= 1) return `${Number.isInteger(hours) ? hours : hours.toFixed(1)}h`;
+  return `${Math.round(ms / 60_000)}m`;
+}
+
+async function headSha(): Promise<string | null> {
+  try {
+    return (await gitRun(["rev-parse", "HEAD"])).stdout.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+/** What the run's own commit changed inside its scope: nothing, status files only, or real output. */
+async function measureMovement(department: string, ownCommit: string | null, preHead: string | null): Promise<Movement> {
+  if (!ownCommit) return "none";
+  try {
+    const { stdout } = await gitRun(["diff-tree", "--no-commit-id", "--name-only", "-r", "-m", "--root", ownCommit]);
+    const files = stdout.split(/\r?\n/).filter(Boolean);
+    // Root runs often work through department folders, so anything they change counts.
+    return classifyMovement(files, department === "_root" ? "" : department);
+  } catch (e: any) {
+    log.warn("could not measure run movement", preHead, e?.message || e);
+    return "unknown";
+  }
 }
 
 async function finalize(
@@ -387,6 +505,7 @@ async function finalize(
   depts: string[],
   info: { exitCode: number; error?: string | null; commitSha?: string | null; status?: Run["status"] },
   conversation?: ProviderConversationResult | null,
+  extra: { kind?: RunKind; goalPath?: string; result?: RunResult | null; movement?: Movement | null } = {},
 ) {
   updateRun(runId, {
     status: info.status ?? (info.exitCode === 0 ? "succeeded" : "failed"),
@@ -396,7 +515,15 @@ async function finalize(
     commit_sha: info.commitSha ?? null,
   });
   releaseClaimsForRun(runId);
-  runEvents.emit("run.finished", { runId, conversation: conversation || null });
+  const payload: RunFinishedPayload = {
+    runId,
+    conversation: conversation || null,
+    result: extra.result ?? null,
+    movement: extra.movement ?? null,
+    kind: extra.kind || "task",
+    goalPath: extra.goalPath || null,
+  };
+  runEvents.emit("run.finished", payload);
 
   await processBacklogForDepartments(depts);
 }
@@ -414,6 +541,9 @@ export async function processBacklogForDepartments(depts: string[]) {
         prompt: payload.prompt,
         provider: payload.provider,
         conversation: payload.conversation,
+        kind: payload.kind,
+        goalPath: payload.goalPath,
+        timeoutMs: payload.timeoutMs,
       };
       const resumed = originalRunId ? await startQueuedRun(originalRunId, replay) : null;
       if (!resumed) {
@@ -458,20 +588,22 @@ export function recoverOrphanedQueuedBacklogRuns(): number {
   return recovered;
 }
 
-async function tryCommitAndPush(runId: string, dept: string, trigger: string): Promise<string | null> {
+async function tryCommitAndPush(runId: string, dept: string, trigger: string): Promise<{ own: string; head: string } | null> {
+  let own: string | null = null;
   try {
     // Stage everything and check if there's something to commit.
     await gitRun(["add", "-A"]);
     const { stdout: status } = await gitRun(["status", "--porcelain"]);
     if (!status.trim()) return null;
     await gitRun(["commit", "-m", `aios: run ${runId} (${trigger})`]);
+    own = (await gitRun(["rev-parse", "HEAD"])).stdout.trim();
     const sync = await syncRepoWithRemote({ notifyOnRemoteWins: true });
     if (!sync.ok) throw new Error(sync.error || "git sync failed after commit");
     const { stdout } = await gitRun(["rev-parse", "HEAD"]);
-    return stdout.trim();
+    return { own, head: stdout.trim() };
   } catch (e: any) {
     log.warn("git commit/push failed", runId, e?.message || e);
-    return null;
+    return own ? { own, head: own } : null;
   }
 }
 
@@ -497,102 +629,53 @@ export function activeProcessCount(scope: "current" | "all" = "current") {
   return [...activeProcesses.values()].filter((entry) => entry.companyId === companyId).length;
 }
 
-async function recordUsage(runId: string, department: string, provider: Provider, logPath: string) {
-  const raw = await readFile(logPath, "utf-8").catch(() => "");
-  const usage = parseUsage(raw);
+async function recordUsage(
+  runId: string,
+  department: string,
+  provider: Provider,
+  usage: { tokensIn: number | null; tokensOut: number | null; costUsd: number | null } | null,
+) {
   db.prepare(`
-    INSERT INTO usage(company_id, run_id, department, provider, tokens_in, tokens_out, cost_usd, recorded_at)
-    VALUES(?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO usage(company_id, run_id, department, provider, tokens_in, tokens_out, cost_usd, recorded_at, source)
+    VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'cli')
   `).run(
     getCurrentCompanyId(),
     runId,
     department,
     provider,
-    usage.tokensIn,
-    usage.tokensOut,
-    usage.costUsd,
+    usage?.tokensIn ?? null,
+    usage?.tokensOut ?? null,
+    usage?.costUsd ?? null,
     Date.now(),
   );
 }
 
-function parseUsage(text: string): { tokensIn: number | null; tokensOut: number | null; costUsd: number | null } {
-  const tokensIn = lastNumberMatch(text, [
-    /(?:input|prompt)[ _-]?tokens["':=\s]+(\d+)/gi,
-    /tokens[_-]?in["':=\s]+(\d+)/gi,
-  ]);
-  const tokensOut = lastNumberMatch(text, [
-    /(?:output|completion)[ _-]?tokens["':=\s]+(\d+)/gi,
-    /tokens[_-]?out["':=\s]+(\d+)/gi,
-  ]);
-  const costUsd = lastDecimalMatch(text, [
-    /(?:estimated|total)?\s*cost(?:_usd)?["':=\s$]+([0-9]+(?:\.[0-9]+)?)/gi,
-    /cost[_-]?usd["':=\s]+([0-9]+(?:\.[0-9]+)?)/gi,
-  ]);
-  return { tokensIn, tokensOut, costUsd };
-}
-
-function lastNumberMatch(text: string, patterns: RegExp[]): number | null {
-  for (const pattern of patterns) {
-    let match: RegExpExecArray | null;
-    let last: number | null = null;
-    while ((match = pattern.exec(text))) last = Number(match[1]);
-    if (last !== null && Number.isFinite(last)) return last;
+/**
+ * Runs left "running" when AIOS stopped (restart, crash, Update now) have no
+ * process any more. Mark them failed and free their claims so the scope is not
+ * blocked until the claim expires.
+ */
+export function recoverInterruptedRuns(): { count: number; departments: string[] } {
+  const rows = db.prepare("SELECT id, department FROM runs WHERE company_id = ? AND status = 'running'").all(getCurrentCompanyId()) as Array<{ id: string; department: string }>;
+  const now = Date.now();
+  const departments = new Set<string>();
+  for (const row of rows) {
+    if (activeProcesses.has(row.id)) continue;
+    updateRun(row.id, { status: "failed", ended_at: now, error: "interrupted: AIOS restarted while this run was active" });
+    const claimed = db.prepare("SELECT department FROM claims WHERE company_id = ? AND run_id = ?").all(getCurrentCompanyId(), row.id) as Array<{ department: string }>;
+    for (const claim of claimed) departments.add(claim.department);
+    departments.add(row.department);
+    releaseClaimsForRun(row.id);
   }
-  return null;
-}
-
-function lastDecimalMatch(text: string, patterns: RegExp[]): number | null {
-  for (const pattern of patterns) {
-    let match: RegExpExecArray | null;
-    let last: number | null = null;
-    while ((match = pattern.exec(text))) last = Number(match[1]);
-    if (last !== null && Number.isFinite(last)) return last;
-  }
-  return null;
-}
-
-function shouldAppendCodexStdout(stdoutText: string, stderrText: string): boolean {
-  const normalizedStdout = normalizeExecText(stdoutText);
-  if (!normalizedStdout) return false;
-  const normalizedStderr = normalizeExecText(stderrText);
-  return !normalizedStderr.includes(normalizedStdout);
-}
-
-function normalizeExecText(text: string): string {
-  return text
-    .replace(/\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])/g, "")
-    .replace(/\r/g, "")
-    .trim();
+  return { count: rows.length, departments: [...departments] };
 }
 
 export function parseProviderConversationResult(provider: Provider, stdoutText: string): ProviderConversationResult {
-  if (provider === "claude-code") {
-    try {
-      const parsed = JSON.parse(stdoutText.trim());
-      return {
-        sessionId: typeof parsed?.session_id === "string" ? parsed.session_id : null,
-        finalMessage: typeof parsed?.result === "string" ? parsed.result.trim() || null : null,
-      };
-    } catch {
-      return { sessionId: null, finalMessage: null };
-    }
-  }
-
-  let sessionId: string | null = null;
-  let finalMessage: string | null = null;
-  for (const line of stdoutText.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const event = JSON.parse(trimmed);
-      if (event?.type === "thread.started" && typeof event.thread_id === "string") {
-        sessionId = event.thread_id;
-      }
-      if (event?.type === "item.completed" && event.item?.type === "agent_message" && typeof event.item.text === "string") {
-        const text = event.item.text.trim();
-        if (text) finalMessage = text;
-      }
-    } catch {}
-  }
-  return { sessionId, finalMessage };
+  const parser = new RunStreamParser(provider);
+  parser.push(stdoutText);
+  parser.end();
+  return {
+    sessionId: parser.sessionId,
+    finalMessage: parser.finalMessage ? stripFencedResult(parser.finalMessage) || null : null,
+  };
 }

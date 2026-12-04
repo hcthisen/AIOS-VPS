@@ -35,7 +35,11 @@ The product docs are `AIOS-PRD.md`, `README.md`, `DEPLOY.md`, `onboarding-caddy.
 - **The repo is the product.** Context, cron tasks, goals, skills, webhook handlers, outbox notifications, env templates, and generated shared context live in the operator's monorepo. Run logs, claims, webhook deliveries, usage metrics, sessions, and credentials are operational state outside the repo.
 - **Root and department scopes are file-backed.** The root scope is `_root`; department scopes are listed in `aios.yaml`. Both can have `AGENTS.md`, `cron/`, `goals/`, `.agents/skills/`, `webhooks/`, `outbox/`, and `logs/`.
 - **Agents are stateless and folder-scoped by convention.** Claude Code or Codex starts in the target folder and becomes whatever that folder's files define. Cron tasks and goals require `provider: claude-code` or `provider: codex`.
-- **Concurrency uses claims.** Serialize runs within one claimed scope and allow different scopes to run in parallel. Backlog entries wait for the claimed scope to release.
+- **Concurrency uses claims.** Serialize runs within one claimed scope and allow different scopes to run in parallel. Backlog entries wait for the claimed scope to release. A claim lasts for the run's time limit plus 15 minutes.
+- **Agents run unrestricted.** Claude Code runs with `--permission-mode bypassPermissions`, Codex with `danger-full-access`. Do not add sandboxes or tool allow-lists; safety work goes into time limits, restart recovery, git rescue, secrets handling and cross-company isolation.
+- **Both CLIs stream JSON.** `server/src/services/runStream.ts` turns Claude `stream-json` and Codex `exec --json` into one event type. Every non-chat run ends with a result in `$AIOS_RESULT_FILE` (`server/src/services/runResult.ts`); the runner, not the agent, acts on it.
+- **The runner owns goals.** `server/src/services/goals.ts` decides intake, work and review runs and enforces the stop rules; agents may not change a goal's `contract`, `status` or `schedule`. Keep decisions in the pure `decideGoalAction` / `applyGoalRunOutcome` functions and cover them in `goals.test.ts`.
+- **Owner decisions go through the inbox.** `server/src/services/inbox.ts` stores them; Telegram delivers them as cards (`telegramUi.ts`) and the dashboard Inbox answers them.
 - **Detect provider auth by file existence.** `~/.claude/.credentials.json` / `~/.claude.json` and `~/.codex/auth.json` are the ground truth. Re-check on render; do not cache auth in the database.
 - **Keep one provider auth session in flight per provider.** Reject duplicate `/start` calls and SIGTERM Codex device-auth children on cancellation.
 - **Caddy is installed stopped while unconfigured.** The dashboard writes the managed `/etc/caddy/Caddyfile` and enables/starts/reloads Caddy only after domain setup or managed public storage host setup requires it.
@@ -56,6 +60,6 @@ The product docs are `AIOS-PRD.md`, `README.md`, `DEPLOY.md`, `onboarding-caddy.
 - Scopes: `org:create_api_key user:profile user:inference user:sessions:claude_code user:mcp_servers user:file_upload`
 - Dashboard port: `3100` (firewall opens 80, 443, 3100)
 - App user: `aios`; app home: `/home/aios`; install dir: `/opt/aios`; repo clone: `/home/aios/repo`
-- Claim timeout default: 6 hours
+- Run time limit default: 24 hours (claims last the time limit plus 15 minutes)
 - Codex device-auth TTL ceiling: 15 minutes
 - System update source checkout: `/var/lib/aios/system-src`

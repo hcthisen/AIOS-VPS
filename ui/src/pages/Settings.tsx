@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 
 import { api, getActiveCompanySlug } from "../api";
 import { Banner } from "../components/Banner";
@@ -10,6 +10,7 @@ import { GithubSetup } from "./GithubSetup";
 import { NotificationsSetup } from "./NotificationsSetup";
 import { ContextSetup } from "./ContextSetup";
 import { formatFixedOffsetTime } from "../components/ServerClock";
+import { formatZoneTime } from "../lib/time";
 
 interface Company {
   id: number;
@@ -249,36 +250,83 @@ function companyStatusLabel(company: Company) {
 
 interface TimeSnapshot {
   serverNow: number;
+  timezone?: string | null;
   timezoneOffsetMinutes: number;
   timezoneLabel: string;
   cronTimezone: string;
+  runTimeoutHours?: number | null;
+}
+
+const DEFAULT_RUN_TIMEOUT_HOURS = 24;
+
+function browserTimeZone(): string {
+  try {
+    return Intl.DateTimeFormat().resolvedOptions().timeZone || "";
+  } catch {
+    return "";
+  }
+}
+
+function supportedTimeZones(): string[] {
+  const intl = Intl as unknown as { supportedValuesOf?: (key: string) => string[] };
+  try {
+    const zones = intl.supportedValuesOf?.("timeZone");
+    if (zones && zones.length) return zones.includes("UTC") ? zones : ["UTC", ...zones];
+  } catch {}
+  const fallback = ["UTC", "Europe/London", "Europe/Berlin", "Europe/Copenhagen", "America/New_York", "America/Chicago", "America/Los_Angeles", "Asia/Tokyo", "Australia/Sydney"];
+  const browser = browserTimeZone();
+  return browser && !fallback.includes(browser) ? [...fallback, browser] : fallback;
 }
 
 function TimeSettings() {
   const [snapshot, setSnapshot] = useState<TimeSnapshot | null>(null);
+  const [zone, setZone] = useState("");
   const [offset, setOffset] = useState(0);
+  const [timeout, setTimeoutHours] = useState(String(DEFAULT_RUN_TIMEOUT_HOURS));
   const [savedAt, setSavedAt] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const zones = useMemo(() => supportedTimeZones(), []);
+  const browserZone = useMemo(() => browserTimeZone(), []);
+
+  const apply = (next: TimeSnapshot) => {
+    setSnapshot(next);
+    setZone(next.timezone || "");
+    setOffset(next.timezoneOffsetMinutes);
+    setTimeoutHours(String(next.runTimeoutHours ?? DEFAULT_RUN_TIMEOUT_HOURS));
+  };
 
   const load = async () => {
-    const next = await api<TimeSnapshot>("/api/settings/time");
-    setSnapshot(next);
-    setOffset(next.timezoneOffsetMinutes);
+    apply(await api<TimeSnapshot>("/api/settings/time"));
   };
 
   useEffect(() => { load().catch((e) => setError(e.message)); }, []);
 
+  const timeoutNum = Number(timeout);
+  const timeoutValid = timeout.trim() !== "" && Number.isFinite(timeoutNum) && timeoutNum >= 0.25 && timeoutNum <= 168;
+  const savedZone = snapshot?.timezone || "";
+  const savedTimeout = snapshot?.runTimeoutHours ?? DEFAULT_RUN_TIMEOUT_HOURS;
+  const dirty = !!snapshot && (
+    zone !== savedZone
+    || (!zone && offset !== snapshot.timezoneOffsetMinutes)
+    || (timeoutValid && timeoutNum !== savedTimeout)
+  );
+
   const save = async () => {
+    if (!timeoutValid) {
+      setError("Run time limit must be between 0.25 and 168 hours.");
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
+      const body: Record<string, unknown> = { timezone: zone, runTimeoutHours: timeoutNum };
+      if (!zone) body.timezoneOffsetMinutes = offset;
       const next = await api<TimeSnapshot>("/api/settings/time", {
         method: "POST",
-        body: JSON.stringify({ timezoneOffsetMinutes: offset }),
+        body: JSON.stringify(body),
       });
-      setSnapshot(next);
-      setOffset(next.timezoneOffsetMinutes);
+      apply(next);
       setSavedAt(Date.now());
       window.dispatchEvent(new Event("aios-time-settings-changed"));
     } catch (e: any) {
@@ -288,31 +336,67 @@ function TimeSettings() {
     }
   };
 
+  const previewNow = snapshot?.serverNow || Date.now();
+  const preview = !snapshot
+    ? "Loading..."
+    : zone
+      ? `${formatZoneTime(previewNow, zone)} ${zone}`
+      : `${formatFixedOffsetTime(previewNow, offset)} ${formatOffsetLabel(offset)}`;
+  const zoneChanged = !!snapshot && (zone !== savedZone || (!zone && offset !== snapshot.timezoneOffsetMinutes));
+
   return (
     <Section
       title="Time"
-      description="Cron tasks and goal wake schedules use this fixed UTC offset. The clock in the sidebar shows the same scheduler time."
+      description="Cron tasks and goal schedules run in this timezone. The clock in the sidebar shows the same scheduler time."
       actions={savedAt ? <span className="small muted">Saved {new Date(savedAt).toLocaleTimeString()}</span> : null}
     >
       <div className="grid-2">
         <label className="col">
           <span className="small muted">Scheduler timezone</span>
+          <select value={zone} onChange={(e) => setZone(e.target.value)}>
+            <option value="">Fixed UTC offset</option>
+            {zones.map((z) => <option key={z} value={z}>{z}</option>)}
+          </select>
+          {browserZone && zone !== browserZone ? (
+            <button type="button" className="icon-btn" onClick={() => setZone(browserZone)}>
+              Use my browser's zone ({browserZone})
+            </button>
+          ) : null}
+        </label>
+        <div className="small">
+          <span className="muted">Current scheduler time</span><br />
+          <b>{preview}</b>
+          {snapshot ? <div className="muted">cron timezone: {zoneChanged ? "will update after save" : snapshot.cronTimezone}</div> : null}
+        </div>
+      </div>
+      {!zone ? (
+        <label className="col narrow">
+          <span className="small muted">Fixed offset</span>
           <select value={offset} onChange={(e) => setOffset(Number(e.target.value))}>
             {timezoneOptions().map((option) => (
               <option key={option.value} value={option.value}>{option.label}</option>
             ))}
           </select>
         </label>
-        <div className="small">
-          <span className="muted">Current scheduler time</span><br />
-          <b>{snapshot ? `${formatFixedOffsetTime(snapshot.serverNow, offset)} ${formatOffsetLabel(offset)}` : "Loading..."}</b>
-          {snapshot ? <div className="muted">cron timezone: {offset === snapshot.timezoneOffsetMinutes ? snapshot.cronTimezone : "will update after save"}</div> : null}
-        </div>
-      </div>
+      ) : null}
+      <div className="small muted">A named zone follows daylight saving time; a fixed offset stays the same all year.</div>
+      <label className="col narrow">
+        <span className="small muted">Run time limit (hours)</span>
+        <input
+          type="number"
+          min={0.25}
+          max={168}
+          step={0.25}
+          value={timeout}
+          onChange={(e) => setTimeoutHours(e.target.value)}
+        />
+        <span className="small muted">AIOS stops any agent run that is still going after this long. Between 0.25 and 168 hours.</span>
+      </label>
       <div className="row">
-        <button className="primary" onClick={save} disabled={busy || !snapshot || offset === snapshot.timezoneOffsetMinutes}>
-          {busy ? "Saving..." : "Save timezone"}
+        <button className="primary" onClick={save} disabled={busy || !snapshot || !dirty || !timeoutValid}>
+          {busy ? "Saving..." : "Save time settings"}
         </button>
+        {!timeoutValid ? <span className="small" style={{ color: "var(--danger)" }}>Enter 0.25 to 168 hours.</span> : null}
         {error ? <span className="small" style={{ color: "var(--danger)" }}>{error}</span> : null}
       </div>
     </Section>

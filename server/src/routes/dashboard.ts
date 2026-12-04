@@ -192,13 +192,18 @@ export function registerDashboardRoutes(router: Router) {
     const onUpdate = (p: { id: string; patch: Partial<Run> }) => {
       if (p.id === runId) write("update", p.patch);
     };
+    const onEvent = (p: { runId: string; event: unknown }) => {
+      if (p.runId === runId) write("event", p.event);
+    };
     runEvents.on("run.output", onOutput);
     runEvents.on("run.finished", onFinished);
     runEvents.on("run.updated", onUpdate);
+    runEvents.on("run.event", onEvent);
     const cleanup = () => {
       runEvents.off("run.output", onOutput);
       runEvents.off("run.finished", onFinished);
       runEvents.off("run.updated", onUpdate);
+      runEvents.off("run.event", onEvent);
     };
     req.on("close", cleanup);
   });
@@ -217,7 +222,8 @@ export function registerDashboardRoutes(router: Router) {
     const handlers: Array<[string, (p: any) => void]> = [
       ["run.created",  (p) => write("run.created", p)],
       ["run.updated",  (p) => write("run.updated", p)],
-      ["run.finished", (p) => write("run.finished", p)],
+      ["run.finished", (p) => write("run.finished", { runId: p.runId, kind: p.kind, goalPath: p.goalPath })],
+      ["run.event",    (p) => write("run.event", p)],
     ];
     for (const [ev, fn] of handlers) runEvents.on(ev, fn);
     req.on("close", () => { for (const [ev, fn] of handlers) runEvents.off(ev, fn); });
@@ -456,22 +462,24 @@ export function registerDashboardRoutes(router: Router) {
       SELECT department,
              COALESCE(SUM(tokens_in), 0)  as tokens_in,
              COALESCE(SUM(tokens_out), 0) as tokens_out,
-             COALESCE(SUM(cost_usd), 0)   as cost_usd,
+             SUM(cost_usd)                as cost_usd,
              COUNT(*) as runs
-      FROM usage WHERE company_id = ? GROUP BY department
+      FROM usage WHERE company_id = ? AND source = 'cli' GROUP BY department
     `).all(getCurrentCompanyId());
     const byDay = db.prepare(`
       SELECT DATE(recorded_at/1000, 'unixepoch') as day,
              COALESCE(SUM(tokens_in), 0)  as tokens_in,
              COALESCE(SUM(tokens_out), 0) as tokens_out,
-             COALESCE(SUM(cost_usd), 0)   as cost_usd
+             SUM(cost_usd)                as cost_usd
       FROM usage
-      WHERE company_id = ?
+      WHERE company_id = ? AND source = 'cli'
       GROUP BY day
       ORDER BY day DESC
       LIMIT 30
     `).all(getCurrentCompanyId());
-    res.json({ byDept, byDay });
+    // Rows from before CLI-reported usage were regex guesses from logs; count them but leave them out of totals.
+    const legacy = db.prepare("SELECT COUNT(*) AS runs FROM usage WHERE company_id = ? AND source IS NULL").get(getCurrentCompanyId()) as { runs: number };
+    res.json({ byDept, byDay, legacyRuns: Number(legacy?.runs || 0), costNote: "Claude Code reports cost per run. Codex reports tokens only (subscription usage has no per-run price)." });
   });
 
   // ---------- File editors ----------

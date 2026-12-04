@@ -3,6 +3,7 @@ import { api } from "../api";
 import { Section } from "../components/Section";
 import { IconButton } from "../components/IconButton";
 import { Drawer } from "../components/Drawer";
+import { GoalBoardEntry, goalNeedsAttention } from "../lib/goals";
 
 interface OwnerNotification {
   id: number;
@@ -33,6 +34,7 @@ export function Overview({ navigate }: { navigate: (t: string) => void }) {
   const [notificationBusy, setNotificationBusy] = useState<string | null>(null);
   const [selectedNotification, setSelectedNotification] = useState<OwnerNotification | null>(null);
   const notificationLimit = 50;
+  const [attention, setAttention] = useState<{ inboxOpen: number | null; goals: GoalBoardEntry[] | null }>({ inboxOpen: null, goals: null });
 
   const refresh = async () => {
     try {
@@ -62,6 +64,24 @@ export function Overview({ navigate }: { navigate: (t: string) => void }) {
     const t = setInterval(load, 5000);
     return () => { canceled = true; clearInterval(t); };
   }, [notificationOffset, notificationQuery, notificationScope, notificationPriority, notificationStatus]);
+
+  useEffect(() => {
+    let canceled = false;
+    const load = async () => {
+      const [inbox, goals] = await Promise.all([
+        api<{ open: number }>("/api/inbox?status=open").catch(() => null),
+        api<{ goals: GoalBoardEntry[] }>("/api/goals").catch(() => null),
+      ]);
+      if (canceled) return;
+      setAttention({
+        inboxOpen: inbox ? inbox.open || 0 : null,
+        goals: goals ? (goals.goals || []).filter(goalNeedsAttention) : null,
+      });
+    };
+    load();
+    const t = setInterval(load, 30_000);
+    return () => { canceled = true; clearInterval(t); };
+  }, []);
 
   const togglePause = async () => {
     if (controls?.paused) await api("/api/controls/resume", { method: "POST" });
@@ -140,6 +160,21 @@ export function Overview({ navigate }: { navigate: (t: string) => void }) {
             {controls?.paused ? "Resume" : "Pause all"}
           </button>
         </div>
+      </div>
+
+      <div className="attention-cards">
+        <button type="button" className="card attention-card" onClick={() => navigate("/inbox")}>
+          <span className="small muted">Inbox</span>
+          <span className={`attention-count ${attention.inboxOpen ? "warn" : ""}`}>{attention.inboxOpen ?? "-"}</span>
+          <span className="small muted">{attention.inboxOpen ? "open item" + (attention.inboxOpen === 1 ? "" : "s") + " waiting for you" : "nothing waiting for you"}</span>
+        </button>
+        <button type="button" className="card attention-card" onClick={() => navigate("/goals")}>
+          <span className="small muted">Goals needing attention</span>
+          <span className={`attention-count ${attention.goals?.length ? "warn" : ""}`}>{attention.goals ? attention.goals.length : "-"}</span>
+          <span className="small muted">
+            {attention.goals?.length ? summarizeAttention(attention.goals) : "no proposals, blocked or paused goals"}
+          </span>
+        </button>
       </div>
 
       <Section title="Active claims">
@@ -358,6 +393,17 @@ export function Overview({ navigate }: { navigate: (t: string) => void }) {
       </Section>
     </div>
   );
+}
+
+function summarizeAttention(goals: GoalBoardEntry[]): string {
+  const proposals = goals.filter((g) => !!g.proposedContract).length;
+  const blocked = goals.filter((g) => g.status === "blocked").length;
+  const paused = goals.filter((g) => g.status === "paused").length;
+  const parts: string[] = [];
+  if (proposals) parts.push(`${proposals} to approve`);
+  if (blocked) parts.push(`${blocked} blocked`);
+  if (paused) parts.push(`${paused} paused`);
+  return parts.join(" · ");
 }
 
 function preview(text: string): string {

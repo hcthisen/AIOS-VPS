@@ -29,18 +29,37 @@ export function timezoneOffsetToEtcGmt(offsetMinutes = config.scheduler.timezone
   return hours > 0 ? `Etc/GMT-${hours}` : `Etc/GMT+${Math.abs(hours)}`;
 }
 
+/** The zone cron schedules run in: a named zone when configured (follows daylight saving), else the fixed offset. */
+export function schedulerTimezone(): string {
+  return config.scheduler.timezone || timezoneOffsetToEtcGmt();
+}
+
 export function schedulerCronOptions(currentDate: Date): { currentDate: Date; tz: string } {
   return {
     currentDate,
-    tz: timezoneOffsetToEtcGmt(),
+    tz: schedulerTimezone(),
   };
 }
 
+/** Current UTC offset of a named zone, in minutes. */
+export function zoneOffsetMinutes(timeZone: string, at = new Date()): number {
+  const parts = new Intl.DateTimeFormat("en-US", {
+    timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  }).formatToParts(at);
+  const get = (type: string) => Number(parts.find((part) => part.type === type)?.value);
+  const asUtc = Date.UTC(get("year"), get("month") - 1, get("day"), get("hour"), get("minute"), get("second"));
+  return Math.round((asUtc - Math.floor(at.getTime() / 1000) * 1000) / 60000);
+}
+
 export function serverTimeSnapshot(now = Date.now()) {
+  const named = config.scheduler.timezone;
+  const offset = named ? zoneOffsetMinutes(named, new Date(now)) : config.scheduler.timezoneOffsetMinutes;
   return {
     serverNow: now,
-    timezoneOffsetMinutes: config.scheduler.timezoneOffsetMinutes,
-    timezoneLabel: timezoneLabel(),
-    cronTimezone: timezoneOffsetToEtcGmt(),
+    timezone: named,
+    timezoneOffsetMinutes: offset,
+    timezoneLabel: named ? `${named} (${timezoneLabel(offset)})` : timezoneLabel(),
+    cronTimezone: schedulerTimezone(),
+    runTimeoutHours: config.runs.timeoutHours,
   };
 }

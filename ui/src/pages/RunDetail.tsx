@@ -1,28 +1,66 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { api, apiStream } from "../api";
+import { EventTimeline } from "../components/EventTimeline";
+import { Markdown } from "../components/Markdown";
+import { ResultLines } from "../components/ResultLines";
+import { RunChips } from "../components/RunChips";
+import { Section } from "../components/Section";
+import {
+  Run,
+  RunEvent,
+  formatDateTime,
+  formatDuration,
+  formatTokens,
+  formatUsd,
+  isActiveStatus,
+  labelize,
+  scopeLabel,
+} from "../lib/runs";
 import type { StoragePublic } from "./files/types";
 
 export function RunDetail({ id, navigate }: { id: string; navigate: (t: string) => void }) {
-  const [run, setRun] = useState<any>(null);
+  const [run, setRun] = useState<Run | null>(null);
   const [text, setText] = useState("");
   const [storage, setStorage] = useState<StoragePublic | null>(null);
+  const [events, setEvents] = useState<RunEvent[] | null>(null);
+  const [logOpen, setLogOpen] = useState(false);
+  const logTouched = useRef(false);
   const ref = useRef<HTMLPreElement>(null);
 
   const refresh = async () => {
-    const r = await api<{ run: any }>(`/api/runs/${id}`); setRun(r.run);
+    const r = await api<{ run: Run }>(`/api/runs/${id}`); setRun(r.run);
   };
 
   useEffect(() => {
+    setEvents(null);
+    logTouched.current = false;
+    setLogOpen(false);
     refresh();
     api<string>(`/api/runs/${id}/log`).then(setText).catch(() => {});
+    api<{ events: RunEvent[] }>(`/api/runs/${id}/events`)
+      .then((r) => setEvents((live) => [...(r.events || []), ...(live || [])]))
+      .catch(() => setEvents((live) => live || []));
     const es = apiStream(`/api/runs/${id}/stream`, {
       onEvent: (event, data) => {
         if (event === "output") setText((t) => t + (data.chunk || ""));
+        if (event === "event" && data) {
+          const next: RunEvent = { ...data, at: data.at ?? Date.now() };
+          setEvents((list) => [...(list || []), next]);
+        }
+        if (event === "update" && data && typeof data === "object") {
+          setRun((current) => (current ? { ...current, ...data } : current));
+        }
         if (event === "finished" || event === "update") refresh();
       },
     });
     return () => es.close();
   }, [id]);
+
+  // Legacy runs have no structured events: open the raw log for them.
+  useEffect(() => {
+    if (logTouched.current || events == null || !run) return;
+    if (!events.length && !run.final_message) setLogOpen(true);
+  }, [events, run?.final_message]);
 
   useEffect(() => {
     if (!run?.department) return;
@@ -31,7 +69,7 @@ export function RunDetail({ id, navigate }: { id: string; navigate: (t: string) 
       .catch(() => setStorage(null));
   }, [run?.department]);
 
-  useEffect(() => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; }, [text]);
+  useEffect(() => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; }, [text, logOpen]);
 
   const kill = async () => { await api(`/api/runs/${id}/kill`, { method: "POST" }); refresh(); };
 
@@ -40,6 +78,8 @@ export function RunDetail({ id, navigate }: { id: string; navigate: (t: string) 
     [text, run?.department, storage],
   );
 
+  const active = isActiveStatus(run?.status);
+
   return (
     <div className="col">
       <a onClick={() => navigate("/runs")} className="small">{"←"} Runs</a>
@@ -47,19 +87,92 @@ export function RunDetail({ id, navigate }: { id: string; navigate: (t: string) 
         <div>
           <h2>Run <span className="mono">{id}</span></h2>
           {run && (
-            <div className="small muted">
-              {run.department} · {run.trigger} · {run.provider || "—"} · <span className="badge">{run.status}</span>
-              {run.commit_sha && <> · commit <code>{run.commit_sha.slice(0, 7)}</code></>}
+            <div className="small muted row" style={{ gap: 6 }}>
+              <span>{scopeLabel(run.department)} {"·"} {run.trigger} {"·"} {run.provider || "—"}</span>
+              <RunChips run={run} showKind />
+              {run.commit_sha && <span>commit <code>{run.commit_sha.slice(0, 7)}</code></span>}
             </div>
           )}
         </div>
         <div className="page-header-actions">
+          {run?.department ? (
+            <button onClick={() => navigate(`/threads/${encodeURIComponent(run.department)}`)}>Open thread</button>
+          ) : null}
           {run?.status === "running" && <button className="danger" onClick={kill}>Kill</button>}
         </div>
       </div>
-      <pre ref={ref} className="log">{rendered}</pre>
+
+      {run ? <ResultPanel run={run} navigate={navigate} /> : null}
+
+      {run?.final_message ? (
+        <Section title="Final answer">
+          <Markdown text={run.final_message} />
+        </Section>
+      ) : null}
+
+      <Section
+        title="Events"
+        description={active ? "Live: tool calls and agent messages appear as the run works." : "Tool calls, agent messages, usage and errors recorded for this run."}
+      >
+        {events == null
+          ? <div className="muted small">Loading events...</div>
+          : <EventTimeline events={events} emptyText={active ? "Waiting for the first event..." : "No structured events were recorded for this run. See the raw log below."} />}
+      </Section>
+
+      <details
+        className="section raw-log"
+        open={logOpen}
+        onToggle={(e) => {
+          const next = (e.currentTarget as HTMLDetailsElement).open;
+          if (next !== logOpen) {
+            logTouched.current = true;
+            setLogOpen(next);
+          }
+        }}
+      >
+        <summary><b>Raw log</b></summary>
+        <pre ref={ref} className="log">{rendered}</pre>
+      </details>
     </div>
   );
+}
+
+function ResultPanel({ run, navigate }: { run: Run; navigate: (t: string) => void }) {
+  const fields: Array<[string, React.ReactNode]> = [];
+  if (run.kind) fields.push(["Kind", run.kind]);
+  if (run.outcome) fields.push(["Outcome", labelize(run.outcome)]);
+  if (run.verdict) fields.push(["Verdict", labelize(run.verdict)]);
+  if (run.movement) fields.push(["Movement", labelize(run.movement)]);
+  fields.push(["Started", formatDateTime(run.started_at) || "—"]);
+  if (run.ended_at) fields.push(["Duration", formatDuration(run.started_at, run.ended_at) || "—"]);
+  if (run.exit_code != null) fields.push(["Exit code", String(run.exit_code)]);
+  if (run.tokens_in != null || run.tokens_out != null) {
+    fields.push(["Tokens", `${formatTokens(run.tokens_in)} in · ${formatTokens(run.tokens_out)} out`]);
+  }
+  if (run.cost_usd != null) fields.push(["Cost", formatUsd(run.cost_usd)]);
+  if (run.session_id) fields.push(["Session", <code key="s" className="break-all">{run.session_id}</code>]);
+  if (run.goal_path) {
+    fields.push(["Goal", <a key="g" className="break-all" onClick={() => navigate(`/goals?goal=${encodeURIComponent(run.goal_path!)}`)}>{goalLabel(run.goal_path)}</a>]);
+  }
+  return (
+    <Section title="Result">
+      <ResultLines run={run} />
+      <div className="result-grid">
+        {fields.map(([label, value]) => (
+          <div key={label} className="small">
+            <span className="muted">{label}</span><br />
+            <b>{value}</b>
+          </div>
+        ))}
+      </div>
+    </Section>
+  );
+}
+
+function goalLabel(path: string): string {
+  const parts = path.split(/[\\/]/).filter(Boolean);
+  const idx = parts.lastIndexOf("goals");
+  return idx > 0 ? parts.slice(Math.max(0, idx - 1)).join("/") : parts.slice(-2).join("/");
 }
 
 const FILE_REF_RE = /(https?:\/\/[^\s<>()"']+|s3:\/\/[^\s<>()"']+)/g;

@@ -19,6 +19,12 @@ export interface AiosConfig {
   };
   scheduler: {
     timezoneOffsetMinutes: number;
+    /** IANA zone such as Europe/Copenhagen; follows daylight saving. Overrides the offset when set. */
+    timezone: string | null;
+  };
+  runs: {
+    /** Hard stop for a single agent run. */
+    timeoutHours: number;
   };
   systemUpdater: {
     repoUrl: string | null;
@@ -81,6 +87,10 @@ function normalize(input: Partial<AiosConfig>): AiosConfig {
         input.scheduler?.timezoneOffsetMinutes
           ?? process.env.AIOS_TIMEZONE_OFFSET_MINUTES,
       ),
+      timezone: normalizeTimezoneName(input.scheduler?.timezone ?? process.env.AIOS_TIMEZONE),
+    },
+    runs: {
+      timeoutHours: normalizeTimeoutHours(input.runs?.timeoutHours ?? process.env.AIOS_RUN_TIMEOUT_HOURS),
     },
     systemUpdater: {
       repoUrl: input.systemUpdater?.repoUrl ?? DEFAULT_SYSTEM_UPDATER_REPO_URL,
@@ -99,6 +109,23 @@ function normalize(input: Partial<AiosConfig>): AiosConfig {
     },
   });
   return out;
+}
+
+export function normalizeTimezoneName(value: unknown): string | null {
+  const name = typeof value === "string" ? value.trim() : "";
+  if (!name) return null;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: name });
+    return name;
+  } catch {
+    return null;
+  }
+}
+
+export function normalizeTimeoutHours(value: unknown): number {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return 24;
+  return Math.min(Math.max(n, 0.25), 168);
 }
 
 function normalizePort(value: unknown): number {

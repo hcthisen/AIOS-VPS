@@ -43,9 +43,19 @@ export function ServerClock() {
   const now = snapshot.serverNow + (Date.now() - receivedAt);
   return (
     <span className="server-clock" title={`Scheduler timezone: ${snapshot.timezoneLabel}`}>
-      {formatFixedOffsetTime(now, snapshot.timezoneOffsetMinutes)} {snapshot.timezoneLabel}
+      {formatFixedOffsetTime(now, snapshot.timezoneOffsetMinutes)} {formatOffsetLabel(snapshot.timezoneOffsetMinutes)}
     </span>
   );
+}
+
+/** Compact "UTC+01" label; the full zone name is in the tooltip. */
+export function formatOffsetLabel(offsetMinutes: number): string {
+  if (!offsetMinutes) return "UTC";
+  const sign = offsetMinutes > 0 ? "+" : "-";
+  const abs = Math.abs(offsetMinutes);
+  const hours = String(Math.floor(abs / 60)).padStart(2, "0");
+  const minutes = abs % 60;
+  return `UTC${sign}${hours}${minutes ? `:${String(minutes).padStart(2, "0")}` : ""}`;
 }
 
 export function formatFixedOffsetTime(epochMs: number, offsetMinutes: number): string {

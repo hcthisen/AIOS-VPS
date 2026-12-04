@@ -27,18 +27,56 @@ export interface CronTask {
   provider?: string;
   paused?: boolean;
   prompt: string;
+  /** Per-task hard stop, from `timeout:` (e.g. "2h", "30m"). */
+  timeoutMs?: number;
 }
+
+export type GoalStatus = "draft" | "active" | "paused" | "blocked" | "complete";
 
 export interface Goal {
   path: string;
   relPath: string;
   department: string;
   name: string;
-  status?: "active" | "paused" | "complete";
+  status?: GoalStatus;
   schedule: string;
   provider?: string;
   prompt: string;
   state?: Record<string, unknown>;
+  /** Work runs between review runs (default 3). */
+  reviewEvery?: number;
+  timeoutMs?: number;
+  /** Approved contract as written in the file. */
+  contract?: unknown;
+  /** Contract proposed by an intake run, waiting for the owner. */
+  proposedContract?: unknown;
+}
+
+const GOAL_STATUSES: GoalStatus[] = ["draft", "active", "paused", "blocked", "complete"];
+
+/**
+ * Older AIOS versions only ran goals whose status was exactly "active", and
+ * agents wrote their own words ("completed", "on hold"). Keep those stopped.
+ */
+export function normalizeGoalStatus(value: unknown): GoalStatus {
+  if (value === undefined || value === null || value === "") return "active";
+  const word = String(value).trim().toLowerCase().replace(/[\s-]+/g, "_");
+  if (GOAL_STATUSES.includes(word as GoalStatus)) return word as GoalStatus;
+  if (["completed", "done", "finished", "achieved", "closed"].includes(word)) return "complete";
+  return "paused";
+}
+
+/** "90m", "2h", "1d" or a number of hours. */
+export function parseDuration(value: unknown): number | undefined {
+  if (value === undefined || value === null || value === "") return undefined;
+  if (typeof value === "number" && Number.isFinite(value) && value > 0) return Math.round(value * 3_600_000);
+  const match = String(value).trim().match(/^(\d+(?:\.\d+)?)\s*(m|min|h|d)?$/i);
+  if (!match) return undefined;
+  const amount = Number(match[1]);
+  const unit = (match[2] || "h").toLowerCase();
+  const ms = unit.startsWith("m") ? amount * 60_000 : unit === "d" ? amount * 86_400_000 : amount * 3_600_000;
+  // setTimeout overflows past ~24.8 days; cap like the global limit (one week).
+  return ms > 0 ? Math.round(Math.min(ms, 168 * 3_600_000)) : undefined;
 }
 
 export interface Department {
@@ -190,6 +228,7 @@ export async function listCronTasks(): Promise<CronTask[]> {
           provider: fm.provider,
           paused: !!fm.paused,
           prompt: parsed.content.trim(),
+          timeoutMs: parseDuration(fm.timeout),
         });
       } catch { /* skip */ }
     }
@@ -215,11 +254,15 @@ export async function listGoals(): Promise<Goal[]> {
           relPath: d.isRoot ? `goals/${f}` : `${d.name}/goals/${f}`,
           department: d.name,
           name: f.replace(/\.md$/, ""),
-          status: (fm.status as any) || "active",
+          status: normalizeGoalStatus(fm.status),
           schedule: String(fm.schedule || fm.cron || DEFAULT_GOAL_SCHEDULE).trim() || DEFAULT_GOAL_SCHEDULE,
           provider: fm.provider,
           prompt: parsed.content.trim(),
-          state: fm.state || {},
+          state: fm.state && typeof fm.state === "object" ? fm.state : {},
+          reviewEvery: Number.isInteger(fm.review_every) && fm.review_every > 0 ? fm.review_every : undefined,
+          timeoutMs: parseDuration(fm.timeout),
+          contract: fm.contract,
+          proposedContract: fm.proposed_contract,
         });
       } catch {}
     }
