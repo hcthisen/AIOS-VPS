@@ -89,7 +89,7 @@ export function DepartmentsPage({ navigate }: { navigate: (t: string) => void })
       </Section>
       <Section
         title="Add department"
-        description="Creates the folder, updates aios.yaml, writes CLAUDE.md and AGENTS.md, and prepares cron, goals, skills, webhooks, and logs directories."
+        description="Creates the folder, updates aios.yaml, writes AGENTS.md, and prepares cron, goals, .agents/skills, webhooks, and logs directories."
         actions={
           <FeedbackButton
             className="primary"

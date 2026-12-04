@@ -1,4 +1,4 @@
-import { join } from "path";
+import { instructionsPath } from "./layout";
 
 import { ROOT_DEPARTMENT_NAME, getRootDepartment, listDepartments } from "./departments";
 import { upsertManagedSection } from "./managedSection";
@@ -9,12 +9,12 @@ const SECTION_ID = "owner-notifications";
 async function contextPaths(deptName: string): Promise<string[]> {
   if (deptName === ROOT_DEPARTMENT_NAME) {
     const root = await getRootDepartment();
-    return [join(root.path, "CLAUDE.md"), join(root.path, "AGENTS.md")];
+    return [instructionsPath(root.path)];
   }
   const depts = await listDepartments();
   const d = depts.find((x) => x.name === deptName);
   if (!d) throw new Error(`department not found: ${deptName}`);
-  return [join(d.path, "CLAUDE.md"), join(d.path, "AGENTS.md")];
+  return [instructionsPath(d.path)];
 }
 
 export async function applyOutboxInstructions(deptName: string): Promise<boolean> {

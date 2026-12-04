@@ -4,7 +4,7 @@
 
 AIOS is a self-hosted execution layer that turns one or more GitHub monorepos into autonomous operating workspaces. A single VPS can manage multiple company repos from the same GitHub account. It runs Claude Code or Codex CLI agents against the active company's repo root or department folders on schedules, webhooks, Telegram messages, or manual dashboard prompts.
 
-Each company repo remains the source of truth for operating context and agent work: `aios.yaml`, `CLAUDE.md`, `AGENTS.md`, `org.md`, `cron/`, `goals/`, `skills/`, `webhooks/`, `.env`, and `outbox/` define what that company does. The dashboard visualizes and edits those files, while SQLite and filesystem logs hold operational state such as companies, users, sessions, claims, runs, webhook deliveries, usage, notifications, setup state, and credentials metadata.
+Each company repo remains the source of truth for operating context and agent work: `aios.yaml`, `AGENTS.md`, `org.md`, `cron/`, `goals/`, `.agents/skills/`, `webhooks/`, `.env`, and `outbox/` define what that company does. The dashboard visualizes and edits those files, while SQLite and filesystem logs hold operational state such as companies, users, sessions, claims, runs, webhook deliveries, usage, notifications, setup state, and credentials metadata.
 
 ## Target User
 
@@ -54,7 +54,7 @@ On first visit to `http://<vps-ip>:3100`, the operator creates the first admin a
 3. `provider_setup` - authorize Claude Code and/or Codex, or skip and connect later.
 4. `github_setup` - connect GitHub, normally with a PAT.
 5. `repo_setup` - create a new repo with AIOS scaffolding or attach an existing repo with root `aios.yaml`.
-6. `context_setup` - write root `org.md`, `CLAUDE.md`, and `AGENTS.md` from shared organization/deployment context.
+6. `context_setup` - write root `org.md` and `AGENTS.md` from shared organization/deployment context.
 7. `notifications` - configure Telegram, email, or none.
 8. `complete` - heartbeat starts doing work.
 
@@ -83,12 +83,12 @@ The parser also tolerates simple `mirrors` metadata, but external subfolder mirr
 
 The root scope and each department can contain:
 
-- `CLAUDE.md` and `AGENTS.md` - provider-neutral agent instructions, kept in sync. If both are missing, AIOS creates generic runnable instructions that do not require company-specific context.
+- `AGENTS.md` - the only instruction file per scope, read natively by Codex and by Claude Code 2.1.277 or later. For older Claude Code installs the executor passes the `AGENTS.md` chain with `--append-system-prompt`. If it is missing, AIOS creates generic runnable instructions that do not require company-specific context.
 - `org.md` - root-authored organization/deployment context copied into departments.
 - `_org.md` - auto-generated map of sibling departments.
 - `cron/*.md` - scheduled prompts with YAML frontmatter.
 - `goals/*.md` - long-running goals with status, schedule, provider, and state.
-- `skills/<name>/SKILL.md` - reusable local procedures mirrored into provider-specific skill folders.
+- `.agents/skills/<name>/SKILL.md` - the only skill folder per scope. Codex reads it directly; sync links each skill into `.claude/skills/` (Claude Code) and `.codex/skills/` (older Codex builds). The links are gitignored and rebuilt on every sync.
 - `webhooks/*.md` - webhook handler prompts.
 - `.env` - environment variables and department storage credentials.
 - `outbox/*.md` - owner-facing notification requests written by agents.
@@ -193,12 +193,12 @@ Dashboard file edits, department creation, cron/goal changes, storage instructio
 
 The sync layer runs after successful pulls, after successful agent runs, and when triggered manually from the dashboard. It:
 
-- Mirrors `CLAUDE.md` and `AGENTS.md` in the repo root and every department, creating generic instructions when both files are absent.
+- Migrates legacy layouts on every sync: folds `CLAUDE.md` and `.claude/CLAUDE.md` into `AGENTS.md` (a diverged file is appended in full under a review heading and reported; symlinked instruction files are never written through), moves skills from `skills/`, `.claude/skills/`, and `.codex/skills/` into `.agents/skills/` (a displaced differing copy is kept under `.agents/legacy/`; old mirror copies of skills already deleted from `skills/` are not restored), rewrites the old AIOS-generated layout lines, untracks the old provider skill copies, and adds the link patterns to `.gitignore`. Scopes with an active claim are skipped until a later sync. Creates generic `AGENTS.md` instructions when the file is absent.
 - Ensures standard automation folders and default skills exist.
 - Applies managed owner-notification instructions into provider context files.
 - Copies root `org.md` into each department.
 - Regenerates `_org.md`.
-- Mirrors `skills/` into `.claude/skills/` and `.codex/skills/`.
+- Links `.agents/skills/<name>` into `.claude/skills/` and `.codex/skills/`, adopting any real skill folder a CLI created there.
 - Ensures a root README exists for newly scaffolded AIOS repos.
 
 When sync commits directly, it uses `aios: sync`.
@@ -236,7 +236,7 @@ Each scope can configure S3-compatible storage through dashboard UI. Storage cre
 - Generate signed URLs.
 - Use Caddy-managed public host routing when a public storage hostname resolves to the VPS.
 - Reconcile imported `AIOS_STORAGE_PUBLIC_BASE_URL` hosts from existing repos by checking live HTTPS, adding the host to managed Caddy when it points at the VPS, and throttling forced repair attempts per hostname to avoid ACME rate limits.
-- Add or reset managed storage instructions in `CLAUDE.md` and `AGENTS.md`.
+- Add or reset managed storage instructions in `AGENTS.md`.
 
 ## System Updates
 

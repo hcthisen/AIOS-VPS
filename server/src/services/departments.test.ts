@@ -1,6 +1,7 @@
 import { describe, it, beforeEach, afterEach } from "node:test";
 import { strict as assert } from "node:assert";
 import { mkdtemp, mkdir, readFile, rm, stat, writeFile } from "fs/promises";
+import { existsSync } from "fs";
 import { join } from "path";
 import { tmpdir } from "os";
 
@@ -52,19 +53,18 @@ describe("departments", () => {
     const yaml = await readFile(join(tempRoot, "aios.yaml"), "utf-8");
     assert.match(yaml, /departments:\n  - sample\n  - marketing-ops\nignored:\n  - node_modules/);
 
-    const claude = await readFile(join(tempRoot, "marketing-ops", "CLAUDE.md"), "utf-8");
     const agents = await readFile(join(tempRoot, "marketing-ops", "AGENTS.md"), "utf-8");
-    assert.equal(agents, claude);
-    assert.match(claude, /# marketing-ops department/);
+    assert.match(agents, /# marketing-ops department/);
+    assert.equal(existsSync(join(tempRoot, "marketing-ops", "CLAUDE.md")), false);
 
     for (const rel of [
       "cron/.gitkeep",
       "goals/.gitkeep",
       "webhooks/.gitkeep",
       "outbox/.gitkeep",
-      "skills/cron-management/SKILL.md",
-      "skills/goal-management/SKILL.md",
-      "skills/outbox-notifications/SKILL.md",
+      ".agents/skills/cron-management/SKILL.md",
+      ".agents/skills/goal-management/SKILL.md",
+      ".agents/skills/outbox-notifications/SKILL.md",
     ]) {
       const s = await stat(join(tempRoot, "marketing-ops", rel));
       assert.ok(s.isFile());

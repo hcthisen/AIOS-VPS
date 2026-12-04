@@ -101,10 +101,9 @@ describe("ownerNotifications", () => {
     await runSyncLayer({ commit: false });
 
     await stat(join(tempRoot, "marketing", "outbox", ".gitkeep"));
-    await stat(join(tempRoot, "marketing", "skills", "outbox-notifications", "SKILL.md"));
-    const claude = await readFile(join(tempRoot, "marketing", "CLAUDE.md"), "utf-8");
+    await stat(join(tempRoot, "marketing", ".agents", "skills", "outbox-notifications", "SKILL.md"));
     const agents = await readFile(join(tempRoot, "marketing", "AGENTS.md"), "utf-8");
-    assert.match(claude, /aios:managed:owner-notifications start/);
+    assert.match(agents, /aios:managed:owner-notifications start/);
     assert.match(agents, /outbox-notifications/);
   });
 });

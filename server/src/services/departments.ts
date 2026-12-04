@@ -13,6 +13,7 @@ import {
   readAiosYaml,
   rootDisplayNameFromYaml,
 } from "./repo";
+import { instructionsPath } from "./layout";
 
 export const ROOT_DEPARTMENT_NAME = "_root";
 export const DEFAULT_GOAL_SCHEDULE = "0 9 * * *";
@@ -91,15 +92,13 @@ export async function createDepartment(input: { name: string }): Promise<Departm
   await writeDepartmentToAiosYaml(name);
   await ensureAutomationWorkspace(deptPath);
 
-  const context = buildDepartmentContextMd(name);
-  await writeFile(join(deptPath, "CLAUDE.md"), context, "utf-8");
-  await writeFile(join(deptPath, "AGENTS.md"), context, "utf-8");
+  await writeFile(instructionsPath(deptPath), buildDepartmentContextMd(name), "utf-8");
   await writeFile(join(deptPath, "README.md"), `# ${name}\n\nDepartment managed by AIOS.\n`, "utf-8");
 
   return {
     name,
     path: deptPath,
-    contextPath: join(deptPath, "CLAUDE.md"),
+    contextPath: instructionsPath(deptPath),
   };
 }
 
@@ -109,7 +108,7 @@ export async function getRootDepartment(): Promise<Department> {
     name: ROOT_DEPARTMENT_NAME,
     displayName: rootDisplayNameFromYaml(y),
     path: config.repoDir,
-    contextPath: join(config.repoDir, "CLAUDE.md"),
+    contextPath: instructionsPath(config.repoDir),
     isRoot: true,
   };
 }
@@ -141,7 +140,7 @@ export async function listDepartments(): Promise<Department[]> {
     out.push({
       name,
       path,
-      contextPath: join(path, "CLAUDE.md"),
+      contextPath: instructionsPath(path),
     });
   }
   return out;

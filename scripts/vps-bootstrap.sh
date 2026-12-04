@@ -35,6 +35,13 @@ AIOS_CODEX_SANDBOX="${AIOS_CODEX_SANDBOX:-danger-full-access}"
 
 export DEBIAN_FRONTEND=noninteractive
 
+AIOS_MIN_CLAUDE_VERSION="${AIOS_MIN_CLAUDE_VERSION:-2.1.277}"
+
+# version_at_least <have> <want>: true when <have> >= <want>.
+version_at_least() {
+  [[ "$(printf '%s\n%s\n' "$2" "$1" | sort -V | head -n1)" == "$2" ]]
+}
+
 run_as_aios_home() {
   local command="$1"
   sudo -u "${AIOS_USER}" env HOME="${AIOS_HOME}" USERPROFILE="${AIOS_HOME}" bash -c \
@@ -209,6 +216,15 @@ if [[ "${AIOS_SKIP_CLIS}" != "1" ]]; then
     fi
   else
     log "Claude Code already present"
+    # AIOS keeps instructions in AGENTS.md only; Claude Code reads that file
+    # natively from 2.1.277. Upgrade older installs so updates keep working.
+    claude_version="$(run_as_aios_home 'claude --version' 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1 || true)"
+    if [[ -n "${claude_version}" ]] && ! version_at_least "${claude_version}" "${AIOS_MIN_CLAUDE_VERSION}"; then
+      log "Claude Code ${claude_version} is older than ${AIOS_MIN_CLAUDE_VERSION}; updating"
+      run_as_aios_home 'timeout 300 claude update' \
+        || run_as_aios_home 'npm install --global --prefix "$HOME/.local" @anthropic-ai/claude-code@latest' \
+        || warn "Claude Code update failed; AIOS will pass AGENTS.md to it explicitly"
+    fi
   fi
 
   if ! command -v codex >/dev/null 2>&1; then

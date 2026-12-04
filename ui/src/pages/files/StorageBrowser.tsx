@@ -121,7 +121,7 @@ export function StorageBrowser(props: Props) {
   };
 
   const handleReset = async () => {
-    if (!window.confirm("Reset the CLAUDE.md File storage section to defaults? Your customizations will be overwritten.")) return;
+    if (!window.confirm("Reset the AGENTS.md File storage section to defaults? Your customizations will be overwritten.")) return;
     try {
       await api(
         `/api/departments/${encodeURIComponent(deptName)}/storage/instructions/reset`,

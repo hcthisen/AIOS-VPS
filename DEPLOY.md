@@ -34,7 +34,7 @@ Visit `http://<vps-ip>:3100`. The page prompts you to create the first admin. Af
 2. **Providers** — Connect Claude Code (OAuth PKCE paste flow) and/or Codex (device-auth with a big monospaced user code and a clickable URL). Skip links are always available.
 3. **GitHub** — Paste a PAT with `repo` scope. PAT mode is the supported onboarding path for creating or attaching a repo and for automatic GitHub webhook setup.
 4. **Repo** — Create a new repo (scaffolded with `aios.yaml`, root context, automation folders, and a sample department) or attach an existing repo (validated for `aios.yaml`).
-5. **Context** — Confirm organization and deployment-scope context. AIOS writes root `org.md`, `CLAUDE.md`, and `AGENTS.md`, then syncs shared context into departments.
+5. **Context** — Confirm organization and deployment-scope context. AIOS writes root `org.md` and `AGENTS.md`, then syncs shared context into departments.
 6. **Notifications** — Telegram, SMTP email, or none. Telegram pairing requires saving the bot token, sending the bot a message, and approving the detected chat.
 7. **Complete** — `setupPhase = complete`, the heartbeat begins ticking, and the main dashboard is reachable.
 

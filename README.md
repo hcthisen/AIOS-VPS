@@ -16,11 +16,11 @@ See [`AIOS-PRD.md`](./AIOS-PRD.md) for the full product specification.
 
 - Scheduled (cron), webhook, and manual triggers
 - Multi-company dashboard with a sidebar company switcher and an add-company wizard
-- Root and department execution scopes (`CLAUDE.md` / `AGENTS.md`, `cron/`, `goals/`, `skills/`, `.env`, `webhooks/`, `outbox/`, `logs/`)
+- Root and department execution scopes (`AGENTS.md`, `cron/`, `goals/`, `.agents/skills/`, `.env`, `webhooks/`, `outbox/`, `logs/`)
 - Per-folder claims with backlog queue
 - Two-way GitHub sync (pull before run, commit + push after)
 - GitHub push webhook registration when using a PAT, with 60-second polling fallback
-- System-managed sync layer: `CLAUDE.md ↔ AGENTS.md`, generic instruction bootstrap, `org.md` propagation, auto-generated `_org.md`
+- System-managed sync layer: automatic migration to one `AGENTS.md` and one `.agents/skills/` per scope, gitignored `.claude/skills` and `.codex/skills` links, generic instruction bootstrap, `org.md` propagation, auto-generated `_org.md`
 - Provider-neutral execution (Claude Code or Codex, selectable per task)
 - Owner notification outbox with Telegram / email delivery
 - Optional inbound Telegram Root Agent chat

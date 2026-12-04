@@ -1,8 +1,7 @@
-// Manage the "## File storage" section in a department's CLAUDE.md and
-// AGENTS.md. Uses the generic managedSection utility so we can later add other
+// Manage the "## File storage" section in a department's AGENTS.md. Uses the generic managedSection utility so we can later add other
 // auto-managed sections without stomping operator edits.
 
-import { join } from "path";
+import { instructionsPath } from "./layout";
 
 import { ROOT_DEPARTMENT_NAME, getRootDepartment, listDepartments } from "./departments";
 import {
@@ -54,12 +53,12 @@ Credentials are in .env as AIOS_STORAGE_* variables.
 async function contextPaths(deptName: string): Promise<string[]> {
   if (deptName === ROOT_DEPARTMENT_NAME) {
     const root = await getRootDepartment();
-    return [join(root.path, "CLAUDE.md"), join(root.path, "AGENTS.md")];
+    return [instructionsPath(root.path)];
   }
   const depts = await listDepartments();
   const d = depts.find((x) => x.name === deptName);
   if (!d) throw new Error(`department not found: ${deptName}`);
-  return [join(d.path, "CLAUDE.md"), join(d.path, "AGENTS.md")];
+  return [instructionsPath(d.path)];
 }
 
 export async function storageInstructionPaths(deptName: string): Promise<string[]> {

@@ -11,6 +11,7 @@ import matter from "gray-matter";
 import { config } from "../config";
 import { getCurrentCompanyId } from "../company-context";
 import { outboxInstructionsBody } from "./outboxInstructionsBody";
+import { LAYOUT_GITIGNORE_BLOCK, instructionsPath, skillsDir } from "./layout";
 import { anthropicAuthDetected, buildAnthropicAuthEnv, buildCommonAuthEnv, buildOpenAiAuthEnv, codexAuthDetected } from "./provider-auth";
 import { cloneUrlWithPat, getGithubCreds, GithubCreds } from "./github";
 import { sendNotification } from "./notifications";
@@ -890,10 +891,10 @@ ${parentLine}
 - Every department also receives an auto-generated \`_org.md\` listing sibling departments and their one-line summaries.
 
 ## Department conventions
-- Keep department-specific instructions in each department's \`CLAUDE.md\` and \`AGENTS.md\`.
+- Keep department-specific instructions in each department's \`AGENTS.md\`.
 - Put scheduled prompts in \`cron/*.md\` with a \`schedule\` frontmatter field.
 - Put long-running objectives and recurring work in \`goals/\`.
-- Put reusable local skills in \`skills/\`.
+- Put reusable skills in \`.agents/skills/<name>/SKILL.md\`; skills in the root \`.agents/skills/\` are available to every department.
 
 ## Cross-department work
 - Start from the local department folder and only leave it when the task clearly requires cross-department context or collaboration.
@@ -917,7 +918,7 @@ One-line summary: ${name} is a department inside this AIOS deployment and owns t
 ## Local structure
 - \`cron/\`: scheduled prompts for recurring work. Each markdown file is a task with frontmatter such as \`schedule: "0 * * * *"\`.
 - \`goals/\`: long-running goals, standing objectives, or recurring work definitions.
-- \`skills/\`: reusable local skills and operating procedures for this department.
+- \`.agents/skills/\`: reusable skills for this department (\`<name>/SKILL.md\`). Skills in the repository root \`.agents/skills/\` are also available here.
 - \`logs/\`: optional local logs or generated artifacts when the department needs them.
 
 ## Shared context
@@ -973,12 +974,32 @@ export async function writeRepoContext(dir: string, input: AiosContextInput): Pr
     sharedConventions: trimParagraph(input.sharedConventions, "Describe the conventions every department should follow."),
   };
   await writeFile(join(dir, "org.md"), buildRootOrgMd(normalized));
-  const rootContext = buildRootContextMd(normalized);
-  await writeFile(join(dir, "CLAUDE.md"), rootContext);
-  await writeFile(join(dir, "AGENTS.md"), rootContext);
+  await writeFile(instructionsPath(dir), buildRootContextMd(normalized));
+  // The wizard regenerates the root context; a leftover CLAUDE.md would be
+  // folded back in by sync, so remove it here.
+  await rm(join(dir, "CLAUDE.md"), { force: true });
 }
 
 export function buildDefaultReadmeMd(name: string): string {
+  return `# ${name}
+
+AIOS turns this Git repository into an autonomous operating workspace: the root scope and each department folder contain the instructions, schedules, goals, skills, environment files, and outputs used by dashboard-triggered Claude Code or Codex runs, while Git remains the source of truth.
+
+## How AIOS Operates
+
+- Heartbeat: runs about once per minute after onboarding is complete. Each tick pulls the repo, runs sync, scans due cron tasks, checks scheduled goal wakeups, and starts or queues runs if the target scope is free.
+- Sync: runs after each successful pull and after successful agent runs. It copies root \`org.md\` into departments, regenerates \`_org.md\`, refreshes the default AIOS skills, and links \`.agents/skills\` into the folders Claude Code and Codex read.
+- Instructions: each scope has one \`AGENTS.md\`. Claude Code and Codex both read it, from the repository root down to the folder a run starts in.
+- Cron: put scheduled prompts in \`cron/*.md\` with frontmatter like \`schedule: "0 * * * *"\`, required \`provider: claude-code|codex\`, and optional \`paused: true\`.
+- Goals: put long-running objectives in \`goals/*.md\` with \`status: active|paused|complete\`, \`schedule: "0 9 * * *"\`, required \`provider: claude-code|codex\`, and \`state: {}\`. Goals are checked once per heartbeat but only run when their own schedule is due; use daily/weekly schedules for strategy or growth work and shorter intervals only for lightweight monitoring.
+- Skills: put reusable procedures in \`.agents/skills/<name>/SKILL.md\`. Skills in the root \`.agents/skills/\` are available to every department. AIOS generates the \`.claude/skills\` and \`.codex/skills\` links from this folder; do not edit those.
+- Outbox: agents write owner-facing notifications to \`outbox/*.md\` only when explicitly requested or when an important incident happens. AIOS stores the message, clears the file, shows it in Overview, and delivers it through Telegram/email when configured.
+- Root scope: root-level \`cron/\`, \`goals/\`, \`.agents/skills/\`, and \`outbox/\` are for maintenance or cross-department work that should start from the repository root.
+`;
+}
+
+/** README generated before AGENTS.md and .agents/skills became the only layout; untouched copies are refreshed. */
+export function buildLegacyReadmeMdV1(name: string): string {
   return `# ${name}
 
 AIOS turns this Git repository into an autonomous operating workspace: the root scope and each department folder contain the instructions, schedules, goals, skills, environment files, and outputs used by dashboard-triggered Claude Code or Codex runs, while Git remains the source of truth.
@@ -997,7 +1018,7 @@ AIOS turns this Git repository into an autonomous operating workspace: the root 
 
 export async function ensureAutomationWorkspace(dir: string): Promise<string[]> {
   const changed: string[] = [];
-  for (const folder of ["cron", "goals", "skills", "webhooks", "logs", "outbox"]) {
+  for (const folder of ["cron", "goals", join(".agents", "skills"), "webhooks", "logs", "outbox"]) {
     await mkdir(join(dir, folder), { recursive: true });
   }
   for (const file of ["cron/.gitkeep", "goals/.gitkeep", "webhooks/.gitkeep", "outbox/.gitkeep"]) {
@@ -1008,15 +1029,15 @@ export async function ensureAutomationWorkspace(dir: string): Promise<string[]> 
     }
   }
   const defaults: Array<[string, string]> = [
-    ["skills/cron-management/SKILL.md", buildCronManagementSkillMd()],
-    ["skills/goal-management/SKILL.md", buildGoalManagementSkillMd()],
-    ["skills/outbox-notifications/SKILL.md", buildOutboxNotificationsSkillMd()],
+    ["cron-management", buildCronManagementSkillMd()],
+    ["goal-management", buildGoalManagementSkillMd()],
+    ["outbox-notifications", buildOutboxNotificationsSkillMd()],
   ];
-  for (const [rel, body] of defaults) {
-    const abs = join(dir, rel);
+  for (const [name, body] of defaults) {
+    const abs = join(skillsDir(dir), name, "SKILL.md");
     if (existsSync(abs)) {
       const current = await readFile(abs, "utf-8").catch(() => "");
-      if (!shouldRefreshDefaultSkill(rel, current)) continue;
+      if (!shouldRefreshDefaultSkill(name, current)) continue;
     }
     await mkdir(dirname(abs), { recursive: true });
     await writeFile(abs, body, "utf-8");
@@ -1025,12 +1046,12 @@ export async function ensureAutomationWorkspace(dir: string): Promise<string[]> 
   return changed;
 }
 
-function shouldRefreshDefaultSkill(rel: string, current: string): boolean {
+function shouldRefreshDefaultSkill(name: string, current: string): boolean {
   if (!current.trim()) return true;
-  if (rel === "skills/cron-management/SKILL.md") {
+  if (name === "cron-management") {
     return current.includes("otherwise omit it") || current.includes("Never delete a cron job");
   }
-  if (rel === "skills/goal-management/SKILL.md") {
+  if (name === "goal-management") {
     return current.includes("Active goals are evaluated about once per heartbeat")
       || current.includes("otherwise omit it")
       || current.includes("Never delete a goal");
@@ -1162,13 +1183,11 @@ ignored:
   await writeFile(join(dir, "README.md"),
     buildDefaultReadmeMd(opts.name));
   await writeFile(join(dir, ".gitignore"),
-    "node_modules/\n.env\n.env.local\nlogs/\n*.log\n");
+    `node_modules/\n.env\n.env.local\nlogs/\n*.log\n\n${LAYOUT_GITIGNORE_BLOCK.join("\n")}\n`);
 
   const dept = join(dir, "sample");
   await ensureAutomationWorkspace(dept);
-  const sampleContext = buildDepartmentContextMd("sample");
-  await writeFile(join(dept, "CLAUDE.md"), sampleContext);
-  await writeFile(join(dept, "AGENTS.md"), sampleContext);
+  await writeFile(instructionsPath(dept), buildDepartmentContextMd("sample"));
   await writeFile(join(dept, "cron", "hello.md"),
     `---
 schedule: "0 * * * *"

@@ -26,7 +26,7 @@ export function ContextSetup({
   basePath = "/api/onboarding/context",
   savePath = "/api/onboarding/context/save",
   title = "Shared context",
-  description = <>This step defines the organization and deployment scope for the whole repository. AIOS writes the root <code>org.md</code> plus the root <code>CLAUDE.md</code> and <code>AGENTS.md</code>, then syncs shared context into each department.</>,
+  description = <>This step defines the organization and deployment scope for the whole repository. AIOS writes the root <code>org.md</code> plus the root <code>AGENTS.md</code>, then syncs shared context into each department.</>,
   submitLabel = "Save context",
 }: {
   onAdvance: () => Promise<void>;

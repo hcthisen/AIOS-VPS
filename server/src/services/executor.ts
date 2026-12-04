@@ -23,6 +23,7 @@ import { runSyncLayer } from "./sync";
 import { isSystemUpdateBlocking } from "./systemUpdate";
 import { displayProvider, isProviderAuthorized } from "./providerAvailability";
 import { processOwnerNotificationOutbox } from "./ownerNotifications";
+import { claudeInstructionArgs } from "./claudeCompat";
 
 export type Provider = "claude-code" | "codex";
 type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access" | "bypass";
@@ -285,6 +286,13 @@ async function actuallyRun(runId: string, depts: string[], req: RunRequest) {
 
   const env = await buildRunEnv(provider, cwd);
   const { bin, args, stdin } = cliArgs(provider, req.prompt, req.conversation);
+  if (provider === "claude-code") {
+    try {
+      args.push(...(await claudeInstructionArgs(config.repoDir, cwd, env)));
+    } catch (e: any) {
+      log.warn("could not prepare AGENTS.md fallback for Claude Code; starting without it", e?.message || e);
+    }
+  }
 
   let child: ChildProcess;
   try {
